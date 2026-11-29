@@ -2,12 +2,15 @@ mod compute;
 mod encoder;
 mod export;
 mod gpu;
+#[cfg(target_os = "windows")]
+mod mf_encoder;
 mod renderer;
 
 use export::{
-    begin_export_session, cancel_export_session, default_export_dir, finish_export_session,
-    get_system_compute_info, push_native_frames_batch, push_raw_frame, push_rgba_frames_batch,
-    resolve_compute_plan, AppState,
+    begin_export_session, cancel_export_session, check_worker_error, claim_frame_range,
+    default_export_dir, finish_export_session, get_export_progress, get_system_compute_info,
+    get_worker_job_config, push_native_frames_batch, push_raw_frame, push_rgba_frames_batch,
+    report_worker_error, resolve_compute_plan, start_worker_pool, stop_worker_pool, AppState,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -22,6 +25,13 @@ pub fn run() {
             default_export_dir,
             begin_export_session,
             push_raw_frame,
+            get_export_progress,
+            start_worker_pool,
+            get_worker_job_config,
+            claim_frame_range,
+            report_worker_error,
+            check_worker_error,
+            stop_worker_pool,
             push_native_frames_batch,
             push_rgba_frames_batch,
             finish_export_session,
@@ -146,12 +156,102 @@ mod tests {
         .expect("VideoSink::open AlphaZip");
 
         let frame = vec![255u8; (w * h * 4) as usize];
-        sink.push_rgba_batch_alpha(vec![frame.clone(), frame], &engine.pool)
+        sink.push_rgba_batch_alpha(vec![frame.clone(), frame], &engine.pool, w, h)
             .expect("push_rgba_batch_alpha");
         sink.finish(&engine.pool).expect("finish ZIP");
 
         let meta = std::fs::metadata(&out_zip).expect("ZIP output exists");
         assert!(meta.len() > 100);
         let _ = std::fs::remove_file(&out_zip);
+    }
+
+    #[test]
+    fn overlapped_out_of_order_4stage_pipeline_e2e() {
+        use export::{spawn_overlapped_raw_pipeline, FramePacket};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let info = detect_system_compute();
+        let engine = Arc::new(RenderEngine::new(2, false, Vec::new()).expect("RenderEngine CPU"));
+        let w = 160u32;
+        let h = 90u32;
+        let out_mp4 = std::env::temp_dir().join("telemetry_studio_4stage_test.mp4");
+        let _ = std::fs::remove_file(&out_mp4);
+
+        let (sink, label) = VideoSink::open(
+            ExportFormat::Mp4H264,
+            out_mp4.clone(),
+            w,
+            h,
+            30,
+            2,
+            false,
+            &info,
+        )
+        .expect("VideoSink::open");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut handle = spawn_overlapped_raw_pipeline(
+            engine,
+            sink,
+            out_mp4.clone(),
+            w,
+            h,
+            ExportFormat::Mp4H264,
+            2,
+            false,
+            label,
+            cancel,
+        );
+
+        let tx_a = handle.tx.take().expect("pipeline tx");
+        let tx_b = tx_a.clone();
+
+        // Two producer threads sending interleaved out-of-order frames [3, 0, 2, 1, 5, 4]
+        let t1 = std::thread::spawn(move || {
+            for idx in [3usize, 2, 5] {
+                let mut buf = vec![0u8; (w * h * 4) as usize];
+                for px in buf.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[(idx * 35) as u8, 120, 220, 255]);
+                }
+                tx_a.send(FramePacket {
+                    index: Some(idx),
+                    bytes: buf,
+                })
+                .expect("send frame");
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for idx in [0usize, 1, 4] {
+                let mut buf = vec![0u8; (w * h * 4) as usize];
+                for px in buf.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[(idx * 35) as u8, 200, 90, 255]);
+                }
+                tx_b.send(FramePacket {
+                    index: Some(idx),
+                    bytes: buf,
+                })
+                .expect("send frame");
+            }
+        });
+
+        t1.join().expect("producer 1 join");
+        t2.join().expect("producer 2 join");
+
+        let worker = handle.worker.take().expect("stage3 worker");
+        let res = worker
+            .join()
+            .expect("pipeline worker thread join")
+            .expect("pipeline result");
+
+        assert_eq!(res.frames_written, 6);
+        assert!(res.size_bytes > 256);
+        let _ = std::fs::remove_file(&out_mp4);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_mf_hardware_probe_runs_cleanly() {
+        let _has_hw = mf_encoder::has_hardware_h264_mft();
     }
 }

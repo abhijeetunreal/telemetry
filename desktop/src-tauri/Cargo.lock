@@ -4709,6 +4709,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tokio",
  "wgpu",
+ "windows",
  "zip",
 ]
 

@@ -232,6 +232,11 @@ pub fn detect_system_compute() -> SystemComputeInfo {
 
     let (ffmpeg_available, hw_encoders) = probe_ffmpeg_encoders();
 
+    #[cfg(target_os = "windows")]
+    let mf_hw = has_hw_gpu && crate::mf_encoder::has_hardware_h264_mft();
+    #[cfg(not(target_os = "windows"))]
+    let mf_hw = false;
+
     let best_encoder_label = if let Some(hw) = hw_encoders.iter().find(|e| {
         matches!(
             e.as_str(),
@@ -239,6 +244,13 @@ pub fn detect_system_compute() -> SystemComputeInfo {
         )
     }) {
         format!("Hardware GPU ({})", hw)
+    } else if mf_hw {
+        let vendor = best_gpu
+            .as_ref()
+            .filter(|g| g.is_hardware)
+            .map(|g| g.vendor.as_str())
+            .unwrap_or("GPU");
+        format!("Hardware GPU ({vendor} Media Foundation H.264)")
     } else if ffmpeg_available && hw_encoders.iter().any(|e| e == "libx264") {
         "Native Multi-Core (x264)".to_string()
     } else {

@@ -293,6 +293,7 @@
       margin-left: -280px;
       margin-top: -280px;
       transform-origin: 50% 50%;
+      transform-style: preserve-3d;
       backface-visibility: hidden;
     }
     .map3d-tiles, .map3d-svg {
@@ -301,10 +302,21 @@
       width: 100%;
       height: 100%;
     }
+    .map3d-tiles {
+      z-index: 1;
+      transform: translateZ(0px);
+      background-color: #11151c;
+      background-image:
+        linear-gradient(rgba(138,180,255,.07) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(138,180,255,.07) 1px, transparent 1px);
+      background-size: 40px 40px;
+    }
+    .map3d-svg { z-index: 2; transform: translateZ(3px); pointer-events: none; }
     .map3d-tiles .maplibregl-control-container { display: none !important; }
     .map3d-hud {
       position: absolute;
       inset: 0;
+      z-index: 4;
       pointer-events: none;
     }
 
@@ -697,6 +709,8 @@
         </div>
 
         <div class="lab-grid">
+          <div class="lab-card"><small>Full Route &amp; Dots</small><div class="lab-svg-box" id="labRoute"></div></div>
+          <div class="lab-card"><small>Glow Trail Map</small><div class="lab-svg-box" id="labGlowMap"></div></div>
           <div class="lab-card"><small>Cartoon Road Trip</small><div class="lab-svg-box" id="labCartoon"></div></div>
           <div class="lab-card"><small>Vibe-o-meter</small><div class="lab-svg-box" id="labVibe"></div></div>
           <div class="lab-card"><small>Comic Burst</small><div class="lab-svg-box" id="labBurst"></div></div>
@@ -1084,9 +1098,14 @@
       const hsS = smooth(hs, 2), hcS = smooth(hc, 2), hdg = F();
       for (let i = 0; i < n; i++) hdg[i] = normDeg(Math.atan2(hsS[i], hcS[i]) / RAD);
       const rp = Array.from({ length: n }, (_, i) => f2(mx[i]) + ' ' + f2(my[i]));
-      let minA = 1e9, maxA = -1e9, maxS = 0;
-      for (let i = 0; i < n; i++) { minA = Math.min(minA, al[i]); maxA = Math.max(maxA, al[i]); maxS = Math.max(maxS, spd[i]); }
-      return { n, T, lat: la, lon: lo, mx, my, alt: al, dist: ds, spd, hdg, dur: T[n - 1], total: ds[n - 1], rp, routeD: 'M' + rp.join('L'), minAlt: minA, maxAlt: maxA, maxSpd: maxS };
+      let minX = 1e18, maxX = -1e18, minY = 1e18, maxY = -1e18, minA = 1e9, maxA = -1e9, maxS = 0;
+      for (let i = 0; i < n; i++) {
+        minX = Math.min(minX, mx[i]); maxX = Math.max(maxX, mx[i]);
+        minY = Math.min(minY, my[i]); maxY = Math.max(maxY, my[i]);
+        minA = Math.min(minA, al[i]); maxA = Math.max(maxA, al[i]);
+        maxS = Math.max(maxS, spd[i]);
+      }
+      return { n, T, lat: la, lon: lo, mx, my, alt: al, dist: ds, spd, hdg, dur: T[n - 1], total: ds[n - 1], rp, routeD: 'M' + rp.join('L'), bounds: { minX, maxX, minY, maxY }, minAlt: minA, maxAlt: maxA, maxSpd: maxS };
     }
 
     const TRACK = buildDemoTrack();
@@ -1122,9 +1141,11 @@
           interactive: false,
           attributionControl: false,
           fadeDuration: 0,
+          preserveDrawingBuffer: true,
           center: [d0.lon, d0.lat],
           zoom: 14
         });
+        heroMap.on('load', () => { try { heroMap.resize(); } catch (e) {} });
         heroMap.on('error', () => { /* keep SVG route crisp if tiles unavailable */ });
       } catch (e) {
         mapTilesOk = false;
@@ -1157,15 +1178,23 @@
       }
 
       const ac = getComputedStyle(document.getElementById('heroMapBox')).getPropertyValue('--w-ac').trim() || '#8ab4ff';
+      const pulseR = 14 + Math.sin(d.t * 4.5) * 4;
+      const sx = TRACK.mx[0], sy = TRACK.my[0], ex = TRACK.mx[TRACK.n - 1], ey = TRACK.my[TRACK.n - 1];
       const svgRoute = `<svg xmlns="http://www.w3.org/2000/svg" width="${PW}" height="${PH}" viewBox="0 0 ${PW} ${PH}">
         <g transform="translate(${cx} ${cy}) scale(${k} ${-k}) translate(${-f2(d.mx)} ${-f2(d.my)})">
           <path d="${TRACK.routeD}" stroke="#000" stroke-opacity=".35" stroke-width="${px * 11}" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
-          <path d="${TRACK.routeD}" stroke="#9ca3af" stroke-opacity=".95" stroke-width="${px * 7}" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+          <path d="${TRACK.routeD}" stroke="#9ca3af" stroke-opacity=".95" stroke-width="${px * 7.5}" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
           <path d="${trav}" stroke="#fff" stroke-opacity=".9" stroke-width="${px * 10}" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
-          <path d="${trav}" stroke="${ac}" stroke-width="${px * 5.5}" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+          <path d="${trav}" stroke="${ac}" stroke-opacity=".24" stroke-width="${px * 22}" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+          <path d="${trav}" stroke="${ac}" stroke-width="${px * 6}" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+          <circle cx="${f2(sx)}" cy="${f2(sy)}" r="${px * 10}" fill="#11151c" stroke="#fff" stroke-width="${px * 3.5}"/>
+          <circle cx="${f2(ex)}" cy="${f2(ey)}" r="${px * 10}" fill="#fff" stroke="#11151c" stroke-width="${px * 3}"/>
         </g>
-        <g transform="translate(${cx} ${cy}) rotate(${f2(d.hdg)})">
-          <path d="M0 -15 L10 11 L0 5 L-10 11 Z" fill="${ac}" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/>
+        <g transform="translate(${cx} ${cy})">
+          <circle r="${f2(pulseR)}" fill="${ac}" fill-opacity=".26"/>
+          <g transform="rotate(${f2(d.hdg)})">
+            <path d="M0 -15 L10 11 L0 5 L-10 11 Z" fill="${ac}" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/>
+          </g>
         </g>
       </svg>`;
       document.getElementById('heroMapSvg').innerHTML = svgRoute;
@@ -1563,6 +1592,51 @@
 
     function renderLabWidgets(k, t) {
       const ac = '#8ab4ff';
+      // 0a. Full Route Map with Start/End & Live Dots (matching map_route)
+      {
+        const w = 260, h = 126, B = TRACK.bounds, pd = 14, bw = Math.max(B.maxX - B.minX, 1), bh = Math.max(B.maxY - B.minY, 1);
+        const mk = Math.min((w - 2 * pd) / bw, (h - 2 * pd) / bh);
+        const tx0 = (w - bw * mk) / 2 - B.minX * mk, ty0 = (h - bh * mk) / 2 + B.maxY * mk;
+        const X = x => tx0 + mk * x, Y = y => ty0 - mk * y, lw = 3.2 / mk;
+        const labT = ((t * (k / 16)) % TRACK.dur);
+        const ld = sampleAt(labT);
+        const trav = 'M' + TRACK.rp.slice(0, ld.i + 1).join('L') + `L${f2(ld.mx)} ${f2(ld.my)}`;
+        const sx = X(TRACK.mx[0]), sy = Y(TRACK.my[0]), ex = X(TRACK.mx[TRACK.n - 1]), ey = Y(TRACK.my[TRACK.n - 1]);
+        document.getElementById('labRoute').innerHTML = `<svg viewBox="0 0 ${w} ${h}">
+          <rect width="${w}" height="${h}" rx="12" fill="#0d1322"/>
+          <g transform="translate(${f2(tx0)} ${f2(ty0)}) scale(${mk} ${-mk})">
+            <path d="${TRACK.routeD}" stroke="#9ca3af" stroke-opacity=".45" stroke-width="${lw * .9}" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="${trav}" stroke="#fff" stroke-opacity=".85" stroke-width="${lw * 1.4}" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="${trav}" stroke="${ac}" stroke-width="${lw}" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          </g>
+          <circle cx="${f2(sx)}" cy="${f2(sy)}" r="4.5" fill="#111" stroke="#fff" stroke-width="1.8"/>
+          <rect x="${f2(ex - 4)}" y="${f2(ey - 4)}" width="8" height="8" rx="1.5" fill="#fff"/>
+          <circle cx="${f2(X(ld.mx))}" cy="${f2(Y(ld.my))}" r="8" fill="${ac}" fill-opacity=".3"/>
+          <circle cx="${f2(X(ld.mx))}" cy="${f2(Y(ld.my))}" r="4.2" fill="${ac}" stroke="#fff" stroke-width="1.6"/>
+        </svg>`;
+      }
+      // 0b. Glow Trail Map (matching map_glow)
+      {
+        const w = 260, h = 126, cx = w / 2, cy = h / 2;
+        const labT = ((t * (k / 16)) % TRACK.dur);
+        const ld = sampleAt(labT);
+        const mk = ((Math.min(w, h) / 2) / 520) * Math.cos(ld.lat * RAD);
+        const lw = 3.6 / mk;
+        const rs = Math.max(0, ld.i - 95);
+        const pts = []; for (let i = rs; i <= ld.i; i++) pts.push(TRACK.rp[i]); pts.push(f2(ld.mx) + ' ' + f2(ld.my));
+        const glowD = 'M' + pts.join('L');
+        document.getElementById('labGlowMap').innerHTML = `<svg viewBox="0 0 ${w} ${h}">
+          <defs><filter id="lGlw" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.5"/></filter><clipPath id="lGc"><rect width="${w}" height="${h}" rx="12"/></clipPath></defs>
+          <rect width="${w}" height="${h}" rx="12" fill="#090d18"/>
+          <g clip-path="url(#lGc)"><g transform="translate(${cx} ${cy}) scale(${mk} ${-mk}) translate(${-f2(ld.mx)} ${-f2(ld.my)})">
+            <path d="${TRACK.routeD}" stroke="#9ca3af" stroke-opacity=".38" stroke-width="${lw * .7}" fill="none" stroke-linecap="round"/>
+            <path d="${glowD}" stroke="#38d1b0" stroke-opacity=".85" stroke-width="${lw * 2.4}" fill="none" stroke-linecap="round" filter="url(#lGlw)"/>
+            <path d="${glowD}" stroke="#38d1b0" stroke-width="${lw}" fill="none" stroke-linecap="round"/>
+          </g></g>
+          <circle cx="${cx}" cy="${cy}" r="9" fill="#38d1b0" fill-opacity=".32" filter="url(#lGlw)"/>
+          <circle cx="${cx}" cy="${cy}" r="4.2" fill="#fff"/>
+        </svg>`;
+      }
       // 1. Cartoon Road Trip
       {
         const w = 320, h = 126, rd = h * .66, cx = w * .42, cy = rd + (h - rd) * .5, cw = w * .26, ch = h * .14, wr = h * .055;

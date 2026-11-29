@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main Telemetry Studio window",
-  "windows": ["main"],
+  "description": "Capability for Telemetry Studio main and parallel worker windows",
+  "windows": ["main", "exp-worker-*"],
   "permissions": [
     "core:default",
     "dialog:default",

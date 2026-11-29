@@ -10,6 +10,29 @@
   const dialog = TAURI.dialog;
   const opener = TAURI.opener;
 
+  // Ensure every MapLibre GL canvas preserves its WebGL drawing buffer for zero-blank export capture
+  (function patchMapLibrePreserveBuffer() {
+    if (!window.maplibregl || typeof window.maplibregl.Map !== 'function' || window.maplibregl.__pbPatched) return;
+    const OrigMap = window.maplibregl.Map;
+    class PreservedMap extends OrigMap {
+      constructor(opts) {
+        super({ ...(opts || {}), preserveDrawingBuffer: true, fadeDuration: 0 });
+      }
+    }
+    Object.setPrototypeOf(PreservedMap, OrigMap);
+    window.maplibregl.Map = PreservedMap;
+    window.maplibregl.__pbPatched = true;
+
+    if (typeof els !== 'undefined' && typeof els.values === 'function') {
+      let reset = false;
+      for (const e of els.values()) {
+        if (e.map) { try { e.map.remove(); } catch (x) {} e.map = null; if (e.cv) { e.cv.remove(); e.cv = null; } e._w = 0; reset = true; }
+        if (e.map3d) { try { e.map3d.remove(); } catch (x) {} e.map3d = null; if (e.cam) { e.cam.remove(); e.cam = null; } e._pw = 0; reset = true; }
+      }
+      if (reset && typeof touch === 'function') touch(false);
+    }
+  })();
+
   const COMP_LS = 'telemetry-compute-v1';
   let sysInfo = null;
   let compPref = { profile: 'auto', customThreads: null, forceGpu: null };
@@ -156,14 +179,18 @@
     return map;
   }
 
-  function loadSvgImage(svgText) {
-    return new Promise((res, rej) => {
-      const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+  function loadSvgImage(svgText, fallbackSvgText) {
+    const loadOne = (txt) => new Promise((res, rej) => {
+      const blob = new Blob([txt], { type: 'image/svg+xml;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const im = new Image();
       im.onload = () => { URL.revokeObjectURL(url); res(im); };
       im.onerror = (err) => { URL.revokeObjectURL(url); rej(err); };
       im.src = url;
+    });
+    return loadOne(svgText).catch((err) => {
+      if (fallbackSvgText && fallbackSvgText !== svgText) return loadOne(fallbackSvgText);
+      throw err;
     });
   }
 
@@ -189,10 +216,10 @@
     return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
   }
 
-  // WebGL2 3D Perspective Projector for map_3d (matches CSS perspective + rotateX + rotateZ + top fade)
+  // WebGL2 3D Perspective Projector for map_3d (32x32 tessellated mesh for exact near-plane clipping)
   function createCam3dProjector() {
     const glCv = document.createElement('canvas');
-    const gl = glCv.getContext('webgl2', { alpha: true, premultipliedAlpha: false, antialias: true });
+    const gl = glCv.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true });
     if (!gl) return null;
 
     const vs = `#version 300 es
@@ -218,7 +245,7 @@
         float cx = cos(rx), sx = sin(rx);
         float y2 = y1 * cx + u_dy;
         float z2 = y1 * sx;
-        float wc = max(0.05, (u_persp - z2) / u_persp);
+        float wc = (u_persp - z2) / u_persp;
         float nx = x1 / (u_w * 0.5);
         float ny = -y2 / (u_h * 0.5);
         gl_Position = vec4(nx, ny, 0.0, wc);
@@ -235,7 +262,7 @@
         vec4 col = texture(u_tex, v_uv);
         if (u_fade > 0.0) {
           float topFrac = 1.0 - (gl_FragCoord.y / u_h);
-          col.a *= clamp(topFrac / (u_fade * 0.01), 0.0, 1.0);
+          col *= clamp(topFrac / (u_fade * 0.01), 0.0, 1.0);
         }
         fragColor = col;
       }`;
@@ -252,16 +279,22 @@
     gl.linkProgram(prog);
     gl.useProgram(prog);
 
+    // 32x32 tessellated quad avoids perspective warps when corners cross z = u_persp
+    const SEG = 32;
+    const verts = [];
+    for (let iy = 0; iy < SEG; iy++) {
+      const y0 = -1 + (2 * iy) / SEG, y1 = -1 + (2 * (iy + 1)) / SEG;
+      const v0 = iy / SEG, v1 = (iy + 1) / SEG;
+      for (let ix = 0; ix < SEG; ix++) {
+        const x0 = -1 + (2 * ix) / SEG, x1 = -1 + (2 * (ix + 1)) / SEG;
+        const u0 = ix / SEG, u1 = (ix + 1) / SEG;
+        verts.push(x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x0, y1, u0, v1, x1, y0, u1, v0, x1, y1, u1, v1);
+      }
+    }
+    const vertCount = verts.length / 4;
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-      -1, -1, 0, 0,
-       1, -1, 1, 0,
-      -1,  1, 0, 1,
-      -1,  1, 0, 1,
-       1, -1, 1, 0,
-       1,  1, 1, 1
-    ]), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
 
     const aPos = gl.getAttribLocation(prog, 'a_pos');
     const aUv = gl.getAttribLocation(prog, 'a_uv');
@@ -290,11 +323,16 @@
       const pCtx = planeCv.getContext('2d');
       pCtx.clearRect(0, 0, C.PW, C.PH);
 
-      if (map3dCanvas && C.tiles) {
-        pCtx.save();
-        pCtx.filter = (C.fx && FX[C.fx]) || 'none';
-        pCtx.drawImage(map3dCanvas, 0, 0, C.PW, C.PH);
-        pCtx.restore();
+      if (C.tiles) {
+        if (map3dCanvas && map3dCanvas.width > 0 && map3dCanvas.height > 0) {
+          pCtx.save();
+          pCtx.filter = (C.fx && FX[C.fx]) || 'none';
+          pCtx.drawImage(map3dCanvas, 0, 0, C.PW, C.PH);
+          pCtx.restore();
+        } else {
+          pCtx.fillStyle = '#11151c';
+          pCtx.fillRect(0, 0, C.PW, C.PH);
+        }
       }
       if (C.svg) {
         const svgImg = await loadSvgImage(C.svg);
@@ -305,10 +343,11 @@
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
       gl.useProgram(prog);
       gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, planeCv);
 
       gl.uniform1f(loc('u_w'), w.w);
@@ -320,7 +359,7 @@
       gl.uniform1f(loc('u_pitch'), C.pitch);
       gl.uniform1f(loc('u_bearing'), C.bearing);
       gl.uniform1f(loc('u_fade'), C.fade || 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.drawArrays(gl.TRIANGLES, 0, vertCount);
       return glCv;
     };
   }
@@ -335,7 +374,10 @@
     const t0 = performance.now();
     for (;;) {
       let ok = true;
-      try { ok = m.loaded() && m.areTilesLoaded(); } catch (e) {}
+      try {
+        const stOk = typeof m.isStyleLoaded === 'function' ? m.isStyleLoaded() : true;
+        ok = stOk && m.loaded() && m.areTilesLoaded();
+      } catch (e) {}
       if (ok || performance.now() - t0 > limit || desktopExp.cancel) return;
       await sleep(25);
     }
@@ -343,6 +385,7 @@
   const mapSnapCache = new WeakMap();
   function snapMapSync(m) {
     const src = m.getCanvas();
+    if (!src || src.width <= 0 || src.height <= 0) return mapSnapCache.get(m) || null;
     let dst = mapSnapCache.get(m);
     if (!dst) { dst = document.createElement('canvas'); mapSnapCache.set(m, dst); }
     if (dst.width !== src.width || dst.height !== src.height) {
@@ -354,16 +397,18 @@
   function syncMapRender(m) {
     return new Promise((res) => {
       let done = false;
-      const fin = () => {
+      const fin = (captured) => {
         if (!done) {
           done = true;
-          try { snapMapSync(m); } catch (e) {}
+          if (captured || !mapSnapCache.get(m)) {
+            try { snapMapSync(m); } catch (e) {}
+          }
           res();
         }
       };
-      m.once('render', fin);
-      try { m.triggerRepaint(); } catch (e) { fin(); }
-      setTimeout(fin, 1500);
+      m.once('render', () => fin(true));
+      try { m.triggerRepaint(); } catch (e) { fin(false); }
+      setTimeout(() => fin(true), 1500);
     });
   }
 
@@ -428,10 +473,296 @@
     return { rate, dur, N, outDur: N / fps };
   }
 
+  // Shared exact-screen frame compositor (used by both main producer and multi-process WebView workers)
+  function createFrameCompositor({ W, H, alpha, fps, fontMap, useVid, vidEl, staticBgCv, cam3dProject }) {
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const c2 = cv.getContext('2d', { alpha: true, willReadFrequently: true });
+    const glassScratch = document.createElement('canvas');
+    const svgCache = new Map();
+    const dt = 1 / fps;
+    let lastZoomStep = -1;
+
+    return async function renderFrameBytes(frameIdx, t, dur, rate) {
+      const hasZoomies = !!window.ZoomChar && S.widgets.some((w) => {
+        const el = els.get(w.id);
+        return el && el.querySelector('canvas.zc');
+      });
+
+      if (hasZoomies) {
+        if (lastZoomStep < 0 || frameIdx <= lastZoomStep) {
+          window.ZoomChar.begin(fps);
+          lastZoomStep = -1;
+        }
+        for (let zi = lastZoomStep + 1; zi < frameIdx; zi++) {
+          S.t = Math.min(dur, (zi * rate) / fps);
+          paint();
+          window.ZoomChar.step(dt);
+        }
+      }
+
+      S.t = t;
+      if (useVid && vidEl) await seekVideo(vidEl, t);
+      paint();
+      for (let g = 0; g < 3 && geo.pending; g++) { if (await geoResolve()) paint(); }
+      if (hasZoomies) {
+        window.ZoomChar.step(dt);
+        lastZoomStep = frameIdx;
+      }
+
+      const maps = liveMaps();
+      if (maps.length) {
+        await Promise.all(maps.map((m) => waitMap(m)));
+        await Promise.all(maps.map((m) => syncMapRender(m)));
+      }
+
+      // 1. Draw Backdrop (Alpha stays truly transparent!)
+      c2.globalAlpha = 1;
+      c2.filter = 'none';
+      c2.shadowColor = 'transparent';
+      c2.shadowBlur = 0;
+      c2.shadowOffsetY = 0;
+
+      if (alpha) {
+        c2.clearRect(0, 0, W, H);
+      } else if (S.settings.bg === 'green') {
+        c2.fillStyle = '#00b140';
+        c2.fillRect(0, 0, W, H);
+      } else if (useVid && vidEl && vidEl.videoWidth) {
+        const k = Math.max(W / vidEl.videoWidth, H / vidEl.videoHeight);
+        const dw = vidEl.videoWidth * k, dh = vidEl.videoHeight * k;
+        c2.fillStyle = '#000'; c2.fillRect(0, 0, W, H);
+        c2.drawImage(vidEl, (W - dw) / 2, (H - dh) / 2, dw, dh);
+      } else if (staticBgCv) {
+        c2.drawImage(staticBgCv, 0, 0);
+      } else {
+        c2.fillStyle = '#000';
+        c2.fillRect(0, 0, W, H);
+      }
+
+      // 2. Decode all changed widget SVGs in parallel on Chromium's image decoder threads
+      const xmlSer = new XMLSerializer();
+      const svgImgs = await Promise.all(S.widgets.map(async (w) => {
+        const el = els.get(w.id);
+        if (!el || !el.sv || !el.sv.innerHTML) return null;
+        const svgEl = el.sv.firstElementChild;
+        const rawSvg = svgEl ? xmlSer.serializeToString(svgEl) : el.sv.innerHTML;
+        const fontName = FONTS[w.p.font] ? w.p.font : 'Inter';
+        const cacheKey = fontName + '|' + rawSvg;
+        const cached = svgCache.get(w.id);
+        if (cached && cached.key === cacheKey) return cached.img;
+
+        const fCss = fontMap.get(fontName) || '';
+        const fam = FONTS[fontName] || FONTS.Inter;
+        const styleBlock = `<style><![CDATA[${fCss}.t{font-family:${fam};font-variant-numeric:tabular-nums;}]]></style>`;
+        const idx = rawSvg.indexOf('>');
+        const fullSvg = idx >= 0 ? rawSvg.slice(0, idx + 1) + styleBlock + rawSvg.slice(idx + 1) : rawSvg;
+        const img = await loadSvgImage(fullSvg, rawSvg);
+        svgCache.set(w.id, { key: cacheKey, img });
+        return img;
+      }));
+
+      // 3. Composite every widget in exact z-order onto W x H canvas
+      for (let wi = 0; wi < S.widgets.length; wi++) {
+        const w = S.widgets[wi];
+        const el = els.get(w.id);
+        if (!el) continue;
+
+        c2.save();
+        c2.globalAlpha = w.p.op != null ? w.p.op : 1;
+
+        if (w.p.bg && w.p.bg !== 'none') {
+          const rad = Math.min(w.p.rad || 0, w.w / 2, w.h / 2);
+          c2.save();
+          roundRectPath(c2, w.x, w.y, w.w, w.h, rad);
+          c2.clip();
+
+          if (w.p.bg === 'glass' && w.p.blur > 0 && !alpha) {
+            const pad = Math.min(48, Math.ceil(w.p.blur * 2));
+            const sx = Math.max(0, Math.floor(w.x - pad));
+            const sy = Math.max(0, Math.floor(w.y - pad));
+            const sw = Math.min(W - sx, Math.ceil(w.w + pad * 2));
+            const sh = Math.min(H - sy, Math.ceil(w.h + pad * 2));
+            if (sw > 0 && sh > 0) {
+              if (glassScratch.width !== sw || glassScratch.height !== sh) {
+                glassScratch.width = sw; glassScratch.height = sh;
+              }
+              const gctx = glassScratch.getContext('2d');
+              gctx.clearRect(0, 0, sw, sh);
+              gctx.drawImage(cv, sx, sy, sw, sh, 0, 0, sw, sh);
+              c2.filter = `blur(${w.p.blur}px) saturate(1.3)`;
+              c2.drawImage(glassScratch, 0, 0, sw, sh, sx, sy, sw, sh);
+              c2.filter = 'none';
+            }
+          }
+
+          c2.fillStyle = hexToRgba(w.p.bgc, w.p.bga != null ? w.p.bga : 0.4);
+          c2.fillRect(w.x, w.y, w.w, w.h);
+
+          if (w.p.bg === 'glass') {
+            roundRectPath(c2, w.x + 0.5, w.y + 0.5, w.w - 1, w.h - 1, Math.max(0, rad - 0.5));
+            c2.strokeStyle = 'rgba(255,255,255,0.12)';
+            c2.lineWidth = 1;
+            c2.stroke();
+          } else if (w.p.bg === 'outline') {
+            roundRectPath(c2, w.x + 1, w.y + 1, w.w - 2, w.h - 2, Math.max(0, rad - 1));
+            c2.strokeStyle = w.p.ac || '#fff';
+            c2.lineWidth = 2;
+            c2.stroke();
+          }
+          c2.restore();
+        }
+
+        if (w._cam && cam3dProject) {
+          const C = w._cam;
+          const m3dSnap = el.map3d ? (mapSnapCache.get(el.map3d) || el.map3d.getCanvas()) : null;
+          const camCv = await cam3dProject(w, C, m3dSnap);
+          c2.save();
+          const rad = C.shape === 'circle' ? Math.min(w.w, w.h) / 2 : (C.rad || 0);
+          roundRectPath(c2, w.x, w.y, w.w, w.h, rad);
+          c2.clip();
+          c2.drawImage(camCv, w.x, w.y, w.w, w.h);
+          c2.restore();
+        }
+
+        if (w._tiles && el.map) {
+          const T = w._tiles;
+          const mSnap = mapSnapCache.get(el.map) || el.map.getCanvas();
+          c2.save();
+          const rad = T.shape === 'circle' ? Math.min(w.w, w.h) / 2 : (T.rad || 0);
+          roundRectPath(c2, w.x, w.y, w.w, w.h, rad);
+          c2.clip();
+          if (mSnap && mSnap.width > 0 && mSnap.height > 0) {
+            c2.filter = (T.fx && FX[T.fx]) || 'none';
+            c2.drawImage(mSnap, w.x, w.y, w.w, w.h);
+            c2.filter = 'none';
+          } else {
+            c2.fillStyle = '#11151c';
+            c2.fillRect(w.x, w.y, w.w, w.h);
+          }
+          c2.restore();
+        }
+
+        const svImg = svgImgs[wi];
+        if (svImg) {
+          c2.save();
+          if (w.p.shadow) {
+            c2.shadowColor = 'rgba(0,0,0,0.6)';
+            c2.shadowBlur = 6;
+            c2.shadowOffsetX = 0;
+            c2.shadowOffsetY = 2;
+          }
+          c2.drawImage(svImg, w.x, w.y, w.w, w.h);
+          c2.restore();
+        }
+
+        const zc = el.querySelector('canvas.zc');
+        if (zc && zc.width > 0 && zc.height > 0) {
+          c2.drawImage(zc, w.x, w.y, w.w, w.h);
+        }
+
+        c2.restore();
+      }
+
+      return new Uint8Array(c2.getImageData(0, 0, W, H).data.buffer);
+    };
+  }
+
+  // Hidden isolated WebView renderer worker entrypoint (spawned for multi-process rendering)
+  async function runExportWorkerProcess(boot) {
+    try {
+      if (typeof setPlaying === 'function' && S.playing) setPlaying(false);
+      const rawCfg = await invoke('get_worker_job_config', { jobId: boot.jobId });
+      const cfg = JSON.parse(rawCfg);
+
+      if (Array.isArray(cfg.geoEntries)) {
+        for (const [k, v] of cfg.geoEntries) GEO.cache.set(k, v);
+      }
+      geo.dead = true; // Workers never hit external Nominatim network API
+      geoHook();
+
+      if (Array.isArray(cfg.trackPts) && cfg.trackPts.length >= 2) {
+        S.settings.roadSmooth = false;
+        track = buildTrack(cfg.trackPts, cfg.srcLabel || 'Track');
+      }
+      restore(cfg.snapshot);
+      if (typeof syncDOM === 'function') syncDOM();
+      if (typeof styleDirty !== 'undefined') styleDirty = false;
+      if (typeof paint === 'function') paint();
+
+      const fontMap = new Map(Object.entries(cfg.fontMapObj || {}));
+      let staticBgCv = null;
+      if (!cfg.alpha) {
+        if (cfg.bgKind === 'scene') {
+          staticBgCv = document.createElement('canvas');
+          staticBgCv.width = cfg.W; staticBgCv.height = cfg.H;
+          const sceneImg = await loadSvgImage(SCENE);
+          staticBgCv.getContext('2d').drawImage(sceneImg, 0, 0, cfg.W, cfg.H);
+        } else if (cfg.bgKind === 'image' && cfg.bgImageDataUrl) {
+          const im = await new Promise((res, rej) => {
+            const img = new Image();
+            img.onload = () => res(img);
+            img.onerror = rej;
+            img.src = cfg.bgImageDataUrl;
+          });
+          staticBgCv = document.createElement('canvas');
+          staticBgCv.width = cfg.W; staticBgCv.height = cfg.H;
+          const bctx = staticBgCv.getContext('2d');
+          const k = Math.max(cfg.W / im.width, cfg.H / im.height);
+          const dw = im.width * k, dh = im.height * k;
+          bctx.fillStyle = '#000'; bctx.fillRect(0, 0, cfg.W, cfg.H);
+          bctx.drawImage(im, (cfg.W - dw) / 2, (cfg.H - dh) / 2, dw, dh);
+        }
+      }
+
+      const renderFrameBytes = createFrameCompositor({
+        W: cfg.W,
+        H: cfg.H,
+        alpha: cfg.alpha,
+        fps: cfg.fps,
+        fontMap,
+        useVid: false,
+        vidEl: null,
+        staticBgCv,
+        cam3dProject: createCam3dProjector(),
+      });
+
+      const inFlight = [];
+      for (;;) {
+        const range = await invoke('claim_frame_range', { jobId: boot.jobId });
+        if (!range) break;
+        for (let i = range.start; i < range.end; i++) {
+          const t = Math.min(cfg.dur, (i * cfg.rate) / cfg.fps);
+          const rawBytes = await renderFrameBytes(i, t, cfg.dur, cfg.rate);
+          const p = invoke('push_raw_frame', rawBytes, {
+            headers: {
+              'x-session-id': cfg.sessionId,
+              'x-frame-index': String(i),
+            },
+          });
+          inFlight.push(p);
+          if (inFlight.length >= 3) await inFlight.shift();
+        }
+      }
+      await Promise.all(inFlight);
+    } catch (e) {
+      await invoke('report_worker_error', {
+        jobId: boot.jobId,
+        error: String((e && e.message) || e || 'Worker error'),
+      }).catch(() => {});
+    }
+  }
+
+  if (window.__EXPORT_WORKER_BOOT__) {
+    runExportWorkerProcess(window.__EXPORT_WORKER_BOOT__);
+    return;
+  }
+
   async function runDesktopExport(fps, format) {
     desktopExp.running = true;
     desktopExp.cancel = false;
     desktopExp.sessionId = null;
+    let activeJobId = null;
 
     const W = (S.settings.W & ~1) || 1920;
     const H = (S.settings.H & ~1) || 1080;
@@ -463,7 +794,7 @@
 
     try {
       if (S.playing) setPlaying(false);
-      progressUI('Starting Rust GPU & Multi-Core Pipeline…', 0, computeBadgeText());
+      progressUI('Starting Multi-Stage GPU + Encoder Pipeline…', 0, computeBadgeText());
 
       const session = await invoke('begin_export_session', {
         req: {
@@ -489,6 +820,7 @@
 
       // Pre-cache static backdrop (scene SVG or background photo) once!
       let staticBgCv = null;
+      let bgImageDataUrl = null;
       const useVid = !!usingVideo();
       const vidEl = document.getElementById('vid');
       if (!alpha) {
@@ -507,212 +839,166 @@
             const dw = im.naturalWidth * k, dh = im.naturalHeight * k;
             bctx.fillStyle = '#000'; bctx.fillRect(0, 0, W, H);
             bctx.drawImage(im, (W - dw) / 2, (H - dh) / 2, dw, dh);
+            try { bgImageDataUrl = staticBgCv.toDataURL('image/png'); } catch (e) {}
           }
         }
       }
 
-      const cv = document.createElement('canvas');
-      cv.width = W; cv.height = H;
-      const c2 = cv.getContext('2d', { alpha: true, willReadFrequently: true });
-      const glassScratch = document.createElement('canvas');
-      const cam3dProject = createCam3dProjector();
-      const svgCache = new Map();
-
-      geoHook();
-      if (window.ZoomChar) window.ZoomChar.begin(fps);
+      const engineDesc = `${session.encoderLabel}${session.gpuActive && session.gpuName ? ' · GPU: ' + session.gpuName : ''}`;
+      if (typeof syncDOM === 'function' && typeof styleDirty !== 'undefined' && styleDirty) {
+        syncDOM();
+        styleDirty = false;
+      }
+      if (typeof paint === 'function') paint();
+      const hasOsmTileWidget = S.widgets.some((w) => w.type.startsWith('map_') && w.p && w.p.style === 'osm' && (typeof TILES === 'undefined' || TILES.ok !== false));
+      const hasMaps = liveMaps().length > 0 || hasOsmTileWidget;
+      const canMultiProc = !useVid && !hasMaps && P.N >= 40 && session.threads >= 3;
+      const desiredWorkers = canMultiProc ? Math.min(4, Math.max(2, Math.floor(session.threads / 2))) : 1;
 
       const t0 = performance.now();
-      const engineDesc = `${session.encoderLabel}${session.gpuActive && session.gpuName ? ' · GPU: ' + session.gpuName : ''}`;
-      const inFlight = [];
-      const maxInFlight = Math.max(2, Math.min(6, session.threads));
+      let usedMultiProc = false;
 
-      for (let i = 0; i < P.N; i++) {
-        if (desktopExp.cancel) throw new Error('cancelled');
-        const t = Math.min(P.dur, (i * P.rate) / fps);
-        S.t = t;
+      if (desiredWorkers >= 2) {
+        try {
+          const trackPts = [];
+          for (let ti = 0; ti < track.n; ti++) {
+            trackPts.push({
+              lat: track.lat[ti],
+              lon: track.lon[ti],
+              time: track.start + track.T[ti] * 1000,
+              alt: track.altSyn ? null : track.alt[ti],
+            });
+          }
+          const bgKind = S.settings.bg === 'green' ? 'green'
+            : (S.settings.bg === 'media' && media && media.kind === 'image' && bgImageDataUrl) ? 'image'
+            : 'scene';
 
-        if (useVid && vidEl) await seekVideo(vidEl, t);
-        paint();
-        for (let g = 0; g < 3 && geo.pending; g++) { if (await geoResolve()) paint(); }
-        if (window.ZoomChar) window.ZoomChar.step(1 / fps);
+          progressUI(`Launching ${desiredWorkers} parallel WebView processes…`, 0, engineDesc);
+          const poolRes = await invoke('start_worker_pool', {
+            req: {
+              sessionId: session.sessionId,
+              workerCount: desiredWorkers,
+              totalFrames: P.N,
+              chunkSize: 8,
+              configJson: JSON.stringify({
+                sessionId: session.sessionId,
+                snapshot: snapshot(),
+                trackPts,
+                srcLabel,
+                fps,
+                W,
+                H,
+                alpha,
+                bgKind,
+                bgImageDataUrl,
+                rate: P.rate,
+                dur: P.dur,
+                fontMapObj: Object.fromEntries(fontMap),
+                geoEntries: Array.from(GEO.cache.entries()),
+              }),
+            },
+          });
+          activeJobId = poolRes.jobId;
+          usedMultiProc = true;
 
-        const maps = liveMaps();
-        if (maps.length) {
-          await Promise.all(maps.map((m) => waitMap(m)));
-          await Promise.all(maps.map((m) => syncMapRender(m)));
-        }
+          // Monitor real-time progress across multi-process WebViews + GPU + Encoder + SSD!
+          const bootDeadline = performance.now() + 20000;
+          for (;;) {
+            if (desktopExp.cancel) throw new Error('cancelled');
+            const wErr = await invoke('check_worker_error', { jobId: activeJobId });
+            if (wErr) throw new Error(wErr);
 
-        // 1. Draw Backdrop (Alpha stays truly transparent!)
-        c2.globalAlpha = 1;
-        c2.filter = 'none';
-        c2.shadowColor = 'transparent';
-        c2.shadowBlur = 0;
-        c2.shadowOffsetY = 0;
+            const prog = await invoke('get_export_progress', { sessionId: session.sessionId });
+            const done = prog.framesQueued || 0;
+            const enc = prog.framesEncoded || 0;
+            const elSec = (performance.now() - t0) / 1000;
+            const fpsActual = elSec > 0.25 && done > 0 ? (done / elSec).toFixed(1) : '--';
+            const eta = done > 4 ? (elSec / done) * (P.N - done) : 0;
 
-        if (alpha) {
-          c2.clearRect(0, 0, W, H);
-        } else if (S.settings.bg === 'green') {
-          c2.fillStyle = '#00b140';
-          c2.fillRect(0, 0, W, H);
-        } else if (useVid && vidEl && vidEl.videoWidth) {
-          const k = Math.max(W / vidEl.videoWidth, H / vidEl.videoHeight);
-          const dw = vidEl.videoWidth * k, dh = vidEl.videoHeight * k;
-          c2.fillStyle = '#000'; c2.fillRect(0, 0, W, H);
-          c2.drawImage(vidEl, (W - dw) / 2, (H - dh) / 2, dw, dh);
-        } else if (staticBgCv) {
-          c2.drawImage(staticBgCv, 0, 0);
-        } else {
-          c2.fillStyle = '#000';
-          c2.fillRect(0, 0, W, H);
-        }
+            progressUI(
+              `Parallel Render (${desiredWorkers} processes): ${done} / ${P.N}`,
+              done / P.N,
+              `${engineDesc} · Encoded ${enc}/${P.N} · ${fpsActual} fps · ~${clockFmt(eta)} left`
+            );
 
-        // 2. Decode all changed widget SVGs in parallel on browser's background image decoder threads
-        const svgImgs = await Promise.all(S.widgets.map(async (w) => {
-          const el = els.get(w.id);
-          if (!el || !el.sv || !el.sv.innerHTML) return null;
-          const rawSvg = el.sv.innerHTML;
-          const fontName = FONTS[w.p.font] ? w.p.font : 'Inter';
-          const cacheKey = fontName + '|' + rawSvg;
-          let cached = svgCache.get(w.id);
-          if (cached && cached.key === cacheKey) return cached.img;
-
-          const fCss = fontMap.get(fontName) || '';
-          const fam = FONTS[fontName] || FONTS.Inter;
-          const styleBlock = `<style><![CDATA[${fCss}.t{font-family:${fam};font-variant-numeric:tabular-nums;}]]></style>`;
-          const idx = rawSvg.indexOf('>');
-          const fullSvg = idx >= 0 ? rawSvg.slice(0, idx + 1) + styleBlock + rawSvg.slice(idx + 1) : rawSvg;
-          const img = await loadSvgImage(fullSvg);
-          svgCache.set(w.id, { key: cacheKey, img });
-          return img;
-        }));
-
-        // 3. Composite every widget in exact z-order onto W x H canvas
-        for (let wi = 0; wi < S.widgets.length; wi++) {
-          const w = S.widgets[wi];
-          const el = els.get(w.id);
-          if (!el) continue;
-
-          c2.save();
-          c2.globalAlpha = w.p.op != null ? w.p.op : 1;
-
-          // Widget background (.bg)
-          if (w.p.bg && w.p.bg !== 'none') {
-            const rad = Math.min(w.p.rad || 0, w.w / 2, w.h / 2);
-            c2.save();
-            roundRectPath(c2, w.x, w.y, w.w, w.h, rad);
-            c2.clip();
-
-            if (w.p.bg === 'glass' && w.p.blur > 0 && !alpha) {
-              const pad = Math.min(48, Math.ceil(w.p.blur * 2));
-              const sx = Math.max(0, Math.floor(w.x - pad));
-              const sy = Math.max(0, Math.floor(w.y - pad));
-              const sw = Math.min(W - sx, Math.ceil(w.w + pad * 2));
-              const sh = Math.min(H - sy, Math.ceil(w.h + pad * 2));
-              if (sw > 0 && sh > 0) {
-                if (glassScratch.width !== sw || glassScratch.height !== sh) {
-                  glassScratch.width = sw; glassScratch.height = sh;
-                }
-                const gctx = glassScratch.getContext('2d');
-                gctx.clearRect(0, 0, sw, sh);
-                gctx.drawImage(cv, sx, sy, sw, sh, 0, 0, sw, sh);
-                c2.filter = `blur(${w.p.blur}px) saturate(1.3)`;
-                c2.drawImage(glassScratch, 0, 0, sw, sh, sx, sy, sw, sh);
-                c2.filter = 'none';
-              }
+            if (done >= P.N) break;
+            if (done === 0 && performance.now() > bootDeadline) {
+              // Graceful fallback if hidden worker startup is blocked on this host
+              await invoke('stop_worker_pool', { jobId: activeJobId }).catch(() => {});
+              activeJobId = null;
+              usedMultiProc = false;
+              break;
             }
-
-            c2.fillStyle = hexToRgba(w.p.bgc, w.p.bga != null ? w.p.bga : 0.4);
-            c2.fillRect(w.x, w.y, w.w, w.h);
-
-            if (w.p.bg === 'glass') {
-              roundRectPath(c2, w.x + 0.5, w.y + 0.5, w.w - 1, w.h - 1, Math.max(0, rad - 0.5));
-              c2.strokeStyle = 'rgba(255,255,255,0.12)';
-              c2.lineWidth = 1;
-              c2.stroke();
-            } else if (w.p.bg === 'outline') {
-              roundRectPath(c2, w.x + 1, w.y + 1, w.w - 2, w.h - 2, Math.max(0, rad - 1));
-              c2.strokeStyle = w.p.ac || '#fff';
-              c2.lineWidth = 2;
-              c2.stroke();
-            }
-            c2.restore();
+            await sleep(90);
           }
 
-          // 3D Chase Map (.cam)
-          if (w._cam && cam3dProject) {
-            const C = w._cam;
-            const m3dSnap = el.map3d ? (mapSnapCache.get(el.map3d) || el.map3d.getCanvas()) : null;
-            const camCv = await cam3dProject(w, C, m3dSnap);
-            c2.save();
-            const rad = C.shape === 'circle' ? Math.min(w.w, w.h) / 2 : (C.rad || 0);
-            roundRectPath(c2, w.x, w.y, w.w, w.h, rad);
-            c2.clip();
-            c2.drawImage(camCv, w.x, w.y, w.w, w.h);
-            c2.restore();
+          if (usedMultiProc && activeJobId) {
+            await invoke('stop_worker_pool', { jobId: activeJobId }).catch(() => {});
+            activeJobId = null;
           }
-
-          // 2D MapLibre Tiles (.cv)
-          if (w._tiles && el.map) {
-            const T = w._tiles;
-            const mSnap = mapSnapCache.get(el.map) || el.map.getCanvas();
-            c2.save();
-            const rad = T.shape === 'circle' ? Math.min(w.w, w.h) / 2 : (T.rad || 0);
-            roundRectPath(c2, w.x, w.y, w.w, w.h, rad);
-            c2.clip();
-            c2.filter = (T.fx && FX[T.fx]) || 'none';
-            c2.drawImage(mSnap, w.x, w.y, w.w, w.h);
-            c2.filter = 'none';
-            c2.restore();
+        } catch (poolErr) {
+          if (String(poolErr && poolErr.message || poolErr).includes('cancelled')) throw poolErr;
+          if (activeJobId) {
+            await invoke('stop_worker_pool', { jobId: activeJobId }).catch(() => {});
+            activeJobId = null;
           }
-
-          // SVG layer (.sv)
-          const svImg = svgImgs[wi];
-          if (svImg) {
-            c2.save();
-            if (w.p.shadow) {
-              c2.shadowColor = 'rgba(0,0,0,0.6)';
-              c2.shadowBlur = 6;
-              c2.shadowOffsetX = 0;
-              c2.shadowOffsetY = 2;
-            }
-            c2.drawImage(svImg, w.x, w.y, w.w, w.h);
-            c2.restore();
-          }
-
-          // Zoomies physics character canvas (.zc)
-          const zc = el.querySelector('canvas.zc');
-          if (zc && zc.width > 0 && zc.height > 0) {
-            c2.drawImage(zc, w.x, w.y, w.w, w.h);
-          }
-
-          c2.restore();
-        }
-
-        // 4. Stream raw RGBA binary directly to Rust background pipeline (ZERO base64, ZERO JSON!)
-        const rawBytes = new Uint8Array(c2.getImageData(0, 0, W, H).data.buffer);
-        const sendPromise = invoke('push_raw_frame', rawBytes, {
-          headers: { 'x-session-id': session.sessionId }
-        });
-        inFlight.push(sendPromise);
-        if (inFlight.length >= maxInFlight) {
-          await inFlight.shift();
-        }
-
-        if (i % 3 === 0 || i === P.N - 1) {
-          const elSec = (performance.now() - t0) / 1000;
-          const eta = i > 0 ? (elSec / (i + 1)) * (P.N - (i + 1)) : 0;
-          const fpsActual = elSec > 0.1 ? ((i + 1) / elSec).toFixed(1) : '--';
-          progressUI(
-            `Rendering frame ${i + 1} of ${P.N}`,
-            (i + 1) / P.N,
-            `${engineDesc} · ${fpsActual} fps · ~${clockFmt(eta)} left`
-          );
-          await sleep(0);
+          // Only fall back cleanly if 0 frames were pushed so far; otherwise surface error
+          const prog = await invoke('get_export_progress', { sessionId: session.sessionId }).catch(() => ({ framesQueued: 0 }));
+          if (prog.framesQueued > 0) throw poolErr;
+          usedMultiProc = false;
         }
       }
 
-      await Promise.all(inFlight);
-      progressUI('Finalizing export…', 1, 'Encoding remaining GOPs & writing file in Rust');
+      if (!usedMultiProc) {
+        const renderFrameBytes = createFrameCompositor({
+          W,
+          H,
+          alpha,
+          fps,
+          fontMap,
+          useVid,
+          vidEl,
+          staticBgCv,
+          cam3dProject: createCam3dProjector(),
+        });
+
+        geoHook();
+        const inFlight = [];
+        const maxInFlight = Math.max(4, Math.min(10, session.threads));
+
+        for (let i = 0; i < P.N; i++) {
+          if (desktopExp.cancel) throw new Error('cancelled');
+          const t = Math.min(P.dur, (i * P.rate) / fps);
+          const rawBytes = await renderFrameBytes(i, t, P.dur, P.rate);
+
+          const sendPromise = invoke('push_raw_frame', rawBytes, {
+            headers: {
+              'x-session-id': session.sessionId,
+              'x-frame-index': String(i),
+            },
+          });
+          inFlight.push(sendPromise);
+          if (inFlight.length >= maxInFlight) {
+            await inFlight.shift();
+          }
+
+          if (i % 3 === 0 || i === P.N - 1) {
+            const elSec = (performance.now() - t0) / 1000;
+            const eta = i > 0 ? (elSec / (i + 1)) * (P.N - (i + 1)) : 0;
+            const fpsActual = elSec > 0.1 ? ((i + 1) / elSec).toFixed(1) : '--';
+            progressUI(
+              `Rendering frame ${i + 1} of ${P.N}`,
+              (i + 1) / P.N,
+              `${engineDesc} · ${fpsActual} fps · ~${clockFmt(eta)} left`
+            );
+            await sleep(0);
+          }
+        }
+
+        await Promise.all(inFlight);
+      }
+
+      progressUI('Finalizing export…', 1, 'Flushing GPU / Encoder & SSD Disk Writer threads');
       const res = await invoke('finish_export_session', { sessionId: session.sessionId });
       desktopExp.sessionId = null;
 
@@ -731,6 +1017,10 @@
       if (revBtn) revBtn.onclick = () => opener.revealItemInDir(res.outPath).catch(() => {});
       document.getElementById('xdone').onclick = closeX;
     } catch (e) {
+      if (activeJobId) {
+        invoke('stop_worker_pool', { jobId: activeJobId }).catch(() => {});
+        activeJobId = null;
+      }
       if (desktopExp.sessionId) {
         invoke('cancel_export_session', { sessionId: desktopExp.sessionId }).catch(() => {});
         desktopExp.sessionId = null;

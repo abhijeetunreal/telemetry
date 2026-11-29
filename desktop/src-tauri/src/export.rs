@@ -5,7 +5,7 @@ use base64::Engine;
 use rayon::prelude::*;
 use resvg::tiny_skia::Pixmap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -13,13 +13,39 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 use tauri::ipc::InvokeBody;
-use tauri::State;
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+
+pub struct FramePacket {
+    pub index: Option<usize>,
+    pub bytes: Vec<u8>,
+}
+
+pub struct RawPipelineHandle {
+    pub tx: Option<SyncSender<FramePacket>>,
+    pub worker: Option<JoinHandle<Result<FinishExportRes, String>>>,
+    pub expected_len: usize,
+    pub frames_queued: Arc<AtomicUsize>,
+    pub frames_encoded: Arc<AtomicUsize>,
+    pub out_path: PathBuf,
+}
+
+pub struct WorkerJobState {
+    pub session_id: String,
+    pub config_json: String,
+    pub total_frames: usize,
+    pub chunk_size: usize,
+    pub next_frame: AtomicUsize,
+    pub worker_labels: Vec<String>,
+    pub temp_dirs: Vec<PathBuf>,
+    pub error: Mutex<Option<String>>,
+}
 
 pub struct AppState {
     pub sys_info: SystemComputeInfo,
     pub sessions: Mutex<HashMap<String, Arc<Mutex<Option<ExportSession>>>>>,
     pub raw_pipelines: Mutex<HashMap<String, RawPipelineHandle>>,
     pub cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub worker_jobs: Mutex<HashMap<String, Arc<WorkerJobState>>>,
 }
 
 impl AppState {
@@ -29,15 +55,9 @@ impl AppState {
             sessions: Mutex::new(HashMap::new()),
             raw_pipelines: Mutex::new(HashMap::new()),
             cancel_flags: Mutex::new(HashMap::new()),
+            worker_jobs: Mutex::new(HashMap::new()),
         }
     }
-}
-
-pub struct RawPipelineHandle {
-    pub tx: Option<SyncSender<Vec<u8>>>,
-    pub worker: Option<JoinHandle<Result<FinishExportRes, String>>>,
-    pub frames_queued: Arc<AtomicUsize>,
-    pub out_path: PathBuf,
 }
 
 pub struct ExportSession {
@@ -92,10 +112,274 @@ pub struct FinishExportRes {
     pub threads: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProgressRes {
+    pub frames_queued: usize,
+    pub frames_encoded: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartWorkerPoolReq {
+    pub session_id: String,
+    pub worker_count: usize,
+    pub total_frames: usize,
+    pub chunk_size: Option<usize>,
+    pub config_json: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerPoolRes {
+    pub job_id: String,
+    pub worker_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameRangeRes {
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawRgbaFrameItem {
     pub rgba_b64: String,
+}
+
+enum ConvertedBatch {
+    Yuv(Vec<Vec<u8>>),
+    Alpha(Vec<Vec<u8>>),
+}
+
+/// Spawns a 4-stage overlapped Rust pipeline:
+/// Stage 1: Frame Reorderer (`BTreeMap` handles out-of-order frames from N producer processes)
+/// Stage 2: Dedicated GPU Compute / Color Conversion (`wgpu` RGBA -> IYUV, or passthrough for Alpha)
+/// Stage 3: Encoder Stage (`VideoSink` — Windows Hardware MF / NVENC / Parallel GOP OpenH264 / Parallel PNG)
+/// Stage 4: Dedicated SSD Disk Writer Thread (inside `VideoSink`)
+pub fn spawn_overlapped_raw_pipeline(
+    engine: Arc<RenderEngine>,
+    sink: VideoSink,
+    out_path: PathBuf,
+    width: u32,
+    height: u32,
+    format: ExportFormat,
+    threads: usize,
+    gpu_active: bool,
+    encoder_label: String,
+    cancel_flag: Arc<AtomicBool>,
+) -> RawPipelineHandle {
+    let expected_len = (width as usize) * (height as usize) * 4;
+    let batch_cap = threads.clamp(4, 12);
+    let queue_cap = (threads * 3).clamp(16, 48);
+
+    let frames_queued = Arc::new(AtomicUsize::new(0));
+    let frames_encoded = Arc::new(AtomicUsize::new(0));
+    let frames_encoded_s3 = Arc::clone(&frames_encoded);
+
+    let (tx_raw, rx_raw) = sync_channel::<FramePacket>(queue_cap);
+    let (tx_stage2, rx_stage2) = sync_channel::<Vec<Vec<u8>>>(3);
+    let (tx_stage3, rx_stage3) = sync_channel::<ConvertedBatch>(3);
+
+    // Stage 1: Reorderer + batch coalescer
+    let c1 = Arc::clone(&cancel_flag);
+    let stage1 = std::thread::spawn(move || -> Result<(), String> {
+        let mut reorder: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut next_expected = 0usize;
+        let mut seq_fallback = 0usize;
+        let mut out_batch: Vec<Vec<u8>> = Vec::with_capacity(batch_cap);
+
+        let drain_contiguous = |reorder: &mut BTreeMap<usize, Vec<u8>>,
+                                next_expected: &mut usize,
+                                out_batch: &mut Vec<Vec<u8>>,
+                                tx_s2: &SyncSender<Vec<Vec<u8>>>|
+         -> Result<(), String> {
+            while let Some(frame) = reorder.remove(next_expected) {
+                *next_expected += 1;
+                out_batch.push(frame);
+                if out_batch.len() >= batch_cap {
+                    let chunk: Vec<Vec<u8>> = out_batch.drain(..).collect();
+                    tx_s2
+                        .send(chunk)
+                        .map_err(|_| "Stage 2 GPU worker stopped unexpectedly".to_string())?;
+                }
+            }
+            Ok(())
+        };
+
+        while let Ok(pkt) = rx_raw.recv() {
+            if c1.load(Ordering::Relaxed) {
+                return Err("cancelled".to_string());
+            }
+            let idx = pkt.index.unwrap_or(seq_fallback);
+            seq_fallback = idx.saturating_add(1);
+            reorder.insert(idx, pkt.bytes);
+
+            while reorder.len() < batch_cap * 2 {
+                match rx_raw.try_recv() {
+                    Ok(more) => {
+                        if c1.load(Ordering::Relaxed) {
+                            return Err("cancelled".to_string());
+                        }
+                        let midx = more.index.unwrap_or(seq_fallback);
+                        seq_fallback = midx.saturating_add(1);
+                        reorder.insert(midx, more.bytes);
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            drain_contiguous(&mut reorder, &mut next_expected, &mut out_batch, &tx_stage2)?;
+        }
+
+        if c1.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+
+        // Stream closed: flush all remaining buffered frames in exact ascending frame-index order
+        drain_contiguous(&mut reorder, &mut next_expected, &mut out_batch, &tx_stage2)?;
+        for (_idx, frame) in reorder {
+            out_batch.push(frame);
+            if out_batch.len() >= batch_cap {
+                let chunk: Vec<Vec<u8>> = out_batch.drain(..).collect();
+                tx_stage2
+                    .send(chunk)
+                    .map_err(|_| "Stage 2 GPU worker stopped unexpectedly".to_string())?;
+            }
+        }
+        if !out_batch.is_empty() {
+            tx_stage2
+                .send(out_batch)
+                .map_err(|_| "Stage 2 GPU worker stopped unexpectedly".to_string())?;
+        }
+        Ok(())
+    });
+
+    // Stage 2: Dedicated GPU color conversion thread (overlaps 100% with encoder + SSD)
+    let c2 = Arc::clone(&cancel_flag);
+    let eng_s2 = Arc::clone(&engine);
+    let stage2 = std::thread::spawn(move || -> Result<(), String> {
+        let mut stage2_err: Option<String> = None;
+
+        while let Ok(rgba_batch) = rx_stage2.recv() {
+            if c2.load(Ordering::Relaxed) {
+                stage2_err = Some("cancelled".to_string());
+                break;
+            }
+            let msg = if format == ExportFormat::AlphaPngZip {
+                ConvertedBatch::Alpha(rgba_batch)
+            } else if eng_s2.gpu.is_some() {
+                let mut yuvs = Vec::with_capacity(rgba_batch.len());
+                for rgba in &rgba_batch {
+                    yuvs.push(eng_s2.rgba_to_yuv420p(rgba, width, height)?);
+                }
+                ConvertedBatch::Yuv(yuvs)
+            } else {
+                let yuvs = eng_s2.pool.install(|| {
+                    rgba_batch
+                        .par_iter()
+                        .map(|rgba| crate::renderer::rgba_to_yuv420p_cpu(rgba, width, height))
+                        .collect()
+                });
+                ConvertedBatch::Yuv(yuvs)
+            };
+
+            if tx_stage3.send(msg).is_err() {
+                stage2_err = Some("Stage 3 encoder stopped unexpectedly".to_string());
+                break;
+            }
+        }
+
+        drop(rx_stage2);
+        drop(tx_stage3);
+
+        let s1_res = stage1
+            .join()
+            .map_err(|_| "Stage 1 reorder thread panicked".to_string())?;
+        if let Some(err) = stage2_err {
+            return Err(err);
+        }
+        s1_res
+    });
+
+    // Stage 3 (+ Stage 4 SSD writer inside VideoSink)
+    let c3 = Arc::clone(&cancel_flag);
+    let worker_out = out_path.clone();
+    let stage3 = std::thread::spawn(move || -> Result<FinishExportRes, String> {
+        let started_at = Instant::now();
+        let mut sink = sink;
+        let mut frames_written = 0usize;
+        let mut encode_err: Option<String> = None;
+
+        while let Ok(batch) = rx_stage3.recv() {
+            if c3.load(Ordering::Relaxed) {
+                encode_err = Some("cancelled".to_string());
+                break;
+            }
+            let res = match batch {
+                ConvertedBatch::Alpha(rgbas) => {
+                    let n = rgbas.len();
+                    sink.push_rgba_batch_alpha(rgbas, &engine.pool, width, height)
+                        .map(|_| n)
+                }
+                ConvertedBatch::Yuv(yuvs) => {
+                    let n = yuvs.len();
+                    sink.push_yuv_batch(yuvs, &engine.pool).map(|_| n)
+                }
+            };
+            match res {
+                Ok(n) => {
+                    frames_written += n;
+                    frames_encoded_s3.store(frames_written, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    encode_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        drop(rx_stage3);
+
+        if let Some(err) = encode_err {
+            let _ = stage2.join();
+            return Err(err);
+        }
+        if c3.load(Ordering::Relaxed) {
+            let _ = stage2.join();
+            return Err("cancelled".to_string());
+        }
+
+        let s2_res = stage2
+            .join()
+            .map_err(|_| "Stage 2 GPU thread panicked".to_string())?;
+        s2_res?;
+
+        sink.finish(&engine.pool)?;
+
+        let meta = std::fs::metadata(&worker_out)
+            .map_err(|e| format!("Cannot read output metadata: {e}"))?;
+        Ok(FinishExportRes {
+            out_path: worker_out.to_string_lossy().to_string(),
+            size_bytes: meta.len(),
+            elapsed_ms: started_at.elapsed().as_millis(),
+            frames_written,
+            encoder_label,
+            gpu_active,
+            threads,
+        })
+    });
+
+    RawPipelineHandle {
+        tx: Some(tx_raw),
+        worker: Some(stage3),
+        expected_len,
+        frames_queued,
+        frames_encoded,
+        out_path,
+    }
 }
 
 #[tauri::command]
@@ -144,7 +428,7 @@ pub fn begin_export_session(
     let mut backdrop_rgba = vec![0u8; pixel_count * 4];
 
     match req.backdrop_kind.as_str() {
-        "alpha" => {}
+        "alpha" | "raw_stream" => {}
         "green" => {
             for px in backdrop_rgba.chunks_exact_mut(4) {
                 px.copy_from_slice(&[0, 177, 64, 255]);
@@ -219,113 +503,25 @@ pub fn begin_export_session(
         .map_err(|_| "Cancel lock poisoned".to_string())?
         .insert(session_id.clone(), Arc::clone(&cancel_flag));
 
-    // Spawn dedicated background Rust pipeline worker for zero-copy raw frame streaming
     if req.backdrop_kind == "raw_stream" {
-        let queue_cap = (plan.threads * 2).clamp(8, 32);
-        let (tx, rx) = sync_channel::<Vec<u8>>(queue_cap);
-        let frames_queued = Arc::new(AtomicUsize::new(0));
-        let worker_cancel = cancel_flag;
-        let worker_out = out_path.clone();
-        let worker_label = encoder_label.clone();
-        let worker_threads = plan.threads;
-        let worker_format = req.format;
-
-        let worker = std::thread::spawn(move || -> Result<FinishExportRes, String> {
-            let started_at = Instant::now();
-            let mut sink = sink;
-            let mut frames_written = 0usize;
-            let expected_len = (w as usize) * (h as usize) * 4;
-            let batch_cap = worker_threads.clamp(4, 16);
-            let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_cap);
-
-            let flush_batch = |batch: &mut Vec<Vec<u8>>,
-                               sink: &mut VideoSink,
-                               written: &mut usize|
-             -> Result<(), String> {
-                if batch.is_empty() {
-                    return Ok(());
-                }
-                let drained: Vec<Vec<u8>> = batch.drain(..).collect();
-                let n = drained.len();
-                if worker_format == ExportFormat::AlphaPngZip {
-                    sink.push_rgba_batch_alpha(drained, &engine.pool)?;
-                } else {
-                    let yuvs: Result<Vec<Vec<u8>>, String> = if engine.gpu.is_some() {
-                        drained
-                            .iter()
-                            .map(|rgba| engine.rgba_to_yuv420p(rgba, w, h))
-                            .collect()
-                    } else {
-                        Ok(engine.pool.install(|| {
-                            drained
-                                .par_iter()
-                                .map(|rgba| crate::renderer::rgba_to_yuv420p_cpu(rgba, w, h))
-                                .collect()
-                        }))
-                    };
-                    sink.push_yuv_batch(yuvs?, &engine.pool)?;
-                }
-                *written += n;
-                Ok(())
-            };
-
-            while let Ok(frame) = rx.recv() {
-                if worker_cancel.load(Ordering::Relaxed) {
-                    return Err("cancelled".to_string());
-                }
-                if frame.len() != expected_len {
-                    return Err(format!(
-                        "Frame size mismatch: got {}, expected {}",
-                        frame.len(),
-                        expected_len
-                    ));
-                }
-                batch.push(frame);
-                while batch.len() < batch_cap {
-                    match rx.try_recv() {
-                        Ok(more) => {
-                            if more.len() == expected_len {
-                                batch.push(more);
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                flush_batch(&mut batch, &mut sink, &mut frames_written)?;
-            }
-
-            if worker_cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".to_string());
-            }
-            flush_batch(&mut batch, &mut sink, &mut frames_written)?;
-            sink.finish(&engine.pool)?;
-
-            let meta = std::fs::metadata(&worker_out)
-                .map_err(|e| format!("Cannot read output metadata: {e}"))?;
-            Ok(FinishExportRes {
-                out_path: worker_out.to_string_lossy().to_string(),
-                size_bytes: meta.len(),
-                elapsed_ms: started_at.elapsed().as_millis(),
-                frames_written,
-                encoder_label: worker_label,
-                gpu_active,
-                threads: worker_threads,
-            })
-        });
+        let handle = spawn_overlapped_raw_pipeline(
+            Arc::new(engine),
+            sink,
+            out_path,
+            w,
+            h,
+            req.format,
+            plan.threads,
+            gpu_active,
+            encoder_label.clone(),
+            cancel_flag,
+        );
 
         state
             .raw_pipelines
             .lock()
             .map_err(|_| "Pipeline lock poisoned".to_string())?
-            .insert(
-                session_id.clone(),
-                RawPipelineHandle {
-                    tx: Some(tx),
-                    worker: Some(worker),
-                    frames_queued,
-                    out_path,
-                },
-            );
+            .insert(session_id.clone(), handle);
     } else {
         let session = ExportSession {
             engine,
@@ -358,7 +554,7 @@ pub fn begin_export_session(
     })
 }
 
-/// Zero-copy binary IPC endpoint: receives raw RGBA `Uint8Array` bytes directly without base64 or JSON.
+/// Zero-copy binary IPC endpoint supporting out-of-order multi-process frame indices via `x-frame-index`.
 #[tauri::command]
 pub async fn push_raw_frame(
     request: tauri::ipc::Request<'_>,
@@ -370,6 +566,12 @@ pub async fn push_raw_frame(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| "Missing x-session-id header".to_string())?
         .to_string();
+
+    let frame_index = request
+        .headers()
+        .get("x-frame-index")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
 
     let cancel = state
         .cancel_flags
@@ -388,7 +590,7 @@ pub async fn push_raw_frame(
         InvokeBody::Json(_) => return Err("Expected raw binary RGBA payload".to_string()),
     };
 
-    let (tx, queued_counter) = {
+    let (tx, expected_len, queued_counter) = {
         let guard = state
             .raw_pipelines
             .lock()
@@ -401,16 +603,236 @@ pub async fn push_raw_frame(
             .as_ref()
             .ok_or_else(|| "Pipeline already finished".to_string())?
             .clone();
-        (tx, Arc::clone(&pipe.frames_queued))
+        (tx, pipe.expected_len, Arc::clone(&pipe.frames_queued))
     };
 
+    if bytes.len() != expected_len {
+        return Err(format!(
+            "Frame size mismatch: got {}, expected {}",
+            bytes.len(),
+            expected_len
+        ));
+    }
+
     tokio::task::spawn_blocking(move || {
-        tx.send(bytes)
-            .map_err(|_| "Export worker stopped unexpectedly".to_string())?;
+        tx.send(FramePacket {
+            index: frame_index,
+            bytes,
+        })
+        .map_err(|_| "Export worker stopped unexpectedly".to_string())?;
         Ok(queued_counter.fetch_add(1, Ordering::Relaxed) + 1)
     })
     .await
     .map_err(|e| format!("Send task error: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_export_progress(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<ExportProgressRes, String> {
+    let guard = state
+        .raw_pipelines
+        .lock()
+        .map_err(|_| "Pipeline lock poisoned".to_string())?;
+    let pipe = guard
+        .get(&session_id)
+        .ok_or_else(|| "Unknown export session".to_string())?;
+    Ok(ExportProgressRes {
+        frames_queued: pipe.frames_queued.load(Ordering::Relaxed),
+        frames_encoded: pipe.frames_encoded.load(Ordering::Relaxed),
+    })
+}
+
+/// Spawns multiple hidden isolated WebView renderer processes that pull frame ranges via
+/// `claim_frame_range` and stream completed frames concurrently into `push_raw_frame`.
+#[tauri::command]
+pub async fn start_worker_pool(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: StartWorkerPoolReq,
+) -> Result<WorkerPoolRes, String> {
+    let worker_count = req.worker_count.clamp(1, 6);
+    let chunk_size = req.chunk_size.unwrap_or(6).clamp(1, 24);
+    let job_id = format!("job_{}", req.session_id);
+
+    let mut labels = Vec::with_capacity(worker_count);
+    let mut temp_dirs = Vec::with_capacity(worker_count);
+    for wid in 0..worker_count {
+        labels.push(format!("exp-worker-{}-{}", req.session_id, wid));
+        temp_dirs.push(std::env::temp_dir().join(format!("telemetry_wv_{}_{}", job_id, wid)));
+    }
+
+    let job = Arc::new(WorkerJobState {
+        session_id: req.session_id.clone(),
+        config_json: req.config_json,
+        total_frames: req.total_frames,
+        chunk_size,
+        next_frame: AtomicUsize::new(0),
+        worker_labels: labels.clone(),
+        temp_dirs: temp_dirs.clone(),
+        error: Mutex::new(None),
+    });
+
+    state
+        .worker_jobs
+        .lock()
+        .map_err(|_| "Worker job lock poisoned".to_string())?
+        .insert(job_id.clone(), job);
+
+    for wid in 0..worker_count {
+        let label = &labels[wid];
+        let data_dir = &temp_dirs[wid];
+        let _ = std::fs::create_dir_all(data_dir);
+        let boot_json = serde_json::json!({
+            "jobId": job_id,
+            "wid": wid,
+            "workerCount": worker_count,
+        });
+        let init_js = format!("window.__EXPORT_WORKER_BOOT__ = {};", boot_json);
+
+        let build_res = WebviewWindowBuilder::new(&app, label, WebviewUrl::App("index.html".into()))
+            .title("Telemetry Worker")
+            .inner_size(640.0, 360.0)
+            .visible(false)
+            .skip_taskbar(true)
+            .focused(false)
+            .data_directory(data_dir.clone())
+            .initialization_script(init_js)
+            .build();
+
+        if let Err(e) = build_res {
+            for prev_label in &labels[..wid] {
+                if let Some(w) = app.get_webview_window(prev_label) {
+                    let _ = w.close();
+                }
+            }
+            if let Ok(mut jobs) = state.worker_jobs.lock() {
+                jobs.remove(&job_id);
+            }
+            return Err(format!("Cannot launch multi-process worker {wid}: {e}"));
+        }
+    }
+
+    Ok(WorkerPoolRes {
+        job_id,
+        worker_count,
+    })
+}
+
+#[tauri::command]
+pub fn get_worker_job_config(state: State<'_, AppState>, job_id: String) -> Result<String, String> {
+    let guard = state
+        .worker_jobs
+        .lock()
+        .map_err(|_| "Worker job lock poisoned".to_string())?;
+    let job = guard
+        .get(&job_id)
+        .ok_or_else(|| "Worker job no longer active".to_string())?;
+    Ok(job.config_json.clone())
+}
+
+#[tauri::command]
+pub fn claim_frame_range(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<Option<FrameRangeRes>, String> {
+    let job = {
+        let guard = state
+            .worker_jobs
+            .lock()
+            .map_err(|_| "Worker job lock poisoned".to_string())?;
+        guard.get(&job_id).cloned()
+    };
+    let Some(job) = job else {
+        return Ok(None);
+    };
+
+    if let Ok(err_guard) = job.error.lock() {
+        if let Some(err) = err_guard.as_ref() {
+            return Err(err.clone());
+        }
+    }
+
+    if let Ok(flags) = state.cancel_flags.lock() {
+        if flags
+            .get(&job.session_id)
+            .map(|f| f.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+    }
+
+    let start = job.next_frame.fetch_add(job.chunk_size, Ordering::Relaxed);
+    if start >= job.total_frames {
+        return Ok(None);
+    }
+    let end = (start + job.chunk_size).min(job.total_frames);
+    Ok(Some(FrameRangeRes { start, end }))
+}
+
+#[tauri::command]
+pub fn report_worker_error(
+    state: State<'_, AppState>,
+    job_id: String,
+    error: String,
+) -> Result<(), String> {
+    if let Ok(guard) = state.worker_jobs.lock() {
+        if let Some(job) = guard.get(&job_id) {
+            if let Ok(mut e) = job.error.lock() {
+                if e.is_none() {
+                    *e = Some(error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn check_worker_error(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<Option<String>, String> {
+    let guard = state
+        .worker_jobs
+        .lock()
+        .map_err(|_| "Worker job lock poisoned".to_string())?;
+    let Some(job) = guard.get(&job_id) else {
+        return Ok(None);
+    };
+    let err = job.error.lock().ok().and_then(|e| e.clone());
+    Ok(err)
+}
+
+#[tauri::command]
+pub fn stop_worker_pool(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), String> {
+    let removed = state
+        .worker_jobs
+        .lock()
+        .map_err(|_| "Worker job lock poisoned".to_string())?
+        .remove(&job_id);
+
+    if let Some(job) = removed {
+        for label in &job.worker_labels {
+            if let Some(w) = app.get_webview_window(label) {
+                let _ = w.close();
+            }
+        }
+        let dirs = job.temp_dirs.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        });
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -466,7 +888,8 @@ pub async fn push_native_frames_batch(
         if sess.format == ExportFormat::AlphaPngZip {
             let count = rendered_rgba.len();
             let mut sink = sess.sink.take().ok_or("Missing sink")?;
-            let res = sink.push_rgba_batch_alpha(rendered_rgba, &sess.engine.pool);
+            let res =
+                sink.push_rgba_batch_alpha(rendered_rgba, &sess.engine.pool, sess.width, sess.height);
             sess.sink = Some(sink);
             res?;
             sess.frames_written += count;
@@ -559,7 +982,8 @@ pub async fn push_rgba_frames_batch(
         if sess.format == ExportFormat::AlphaPngZip {
             let count = rgba_list.len();
             let mut sink = sess.sink.take().ok_or("Missing sink")?;
-            let res = sink.push_rgba_batch_alpha(rgba_list, &sess.engine.pool);
+            let res =
+                sink.push_rgba_batch_alpha(rgba_list, &sess.engine.pool, sess.width, sess.height);
             sess.sink = Some(sink);
             res?;
             sess.frames_written += count;
