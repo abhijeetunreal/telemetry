@@ -1,4 +1,5 @@
 use bytemuck::{Pod, Zeroable};
+use std::sync::Mutex;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -377,6 +378,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+struct YuvScratch {
+    width: u32,
+    height: u32,
+    y_len: usize,
+    uv_len: usize,
+    y_word_bytes: usize,
+    uv_word_bytes: usize,
+    out_bytes: usize,
+    total_words: u32,
+    in_buf: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    read_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
 pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -386,6 +402,7 @@ pub struct GpuContext {
     glass_bgl: wgpu::BindGroupLayout,
     yuv_pipeline: wgpu::ComputePipeline,
     yuv_bgl: wgpu::BindGroupLayout,
+    yuv_scratch: Mutex<Option<YuvScratch>>,
 }
 
 impl GpuContext {
@@ -502,6 +519,7 @@ impl GpuContext {
             glass_bgl,
             yuv_pipeline,
             yuv_bgl,
+            yuv_scratch: Mutex::new(None),
         })
     }
 
@@ -734,64 +752,97 @@ impl GpuContext {
     }
 
     pub fn rgba_to_yuv420p(&self, rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-        let y_len = (width as usize) * (height as usize);
-        let uv_len = ((width / 2) as usize) * ((height / 2) as usize);
-        let y_words = y_len.div_ceil(4) as u32;
-        let uv_words = uv_len.div_ceil(4) as u32;
-        let total_words = y_words + uv_words * 2;
-        let out_bytes = (total_words as usize) * 4;
+        let mut guard = self
+            .yuv_scratch
+            .lock()
+            .map_err(|_| "GPU scratch lock poisoned".to_string())?;
 
-        let params = YuvParams {
-            width,
-            height,
-            y_words,
-            uv_words,
+        let need_alloc = match guard.as_ref() {
+            Some(s) => s.width != width || s.height != height,
+            None => true,
         };
-        let u_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("YuvParams"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let in_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("YuvIn"),
-                contents: rgba,
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("YuvOut"),
-            size: out_bytes as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let read_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("YuvRead"),
-            size: out_bytes as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("YuvBG"),
-            layout: &self.yuv_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: in_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out_buf.as_entire_binding(),
-                },
-            ],
-        });
+        if need_alloc {
+            let y_len = (width as usize) * (height as usize);
+            let uv_len = ((width / 2) as usize) * ((height / 2) as usize);
+            let y_words = y_len.div_ceil(4) as u32;
+            let uv_words = uv_len.div_ceil(4) as u32;
+            let total_words = y_words + uv_words * 2;
+            let out_bytes = (total_words as usize) * 4;
+            let in_bytes = (width as u64) * (height as u64) * 4;
+
+            let params = YuvParams {
+                width,
+                height,
+                y_words,
+                uv_words,
+            };
+            let u_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("YuvParams"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let in_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("YuvIn"),
+                size: in_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("YuvOut"),
+                size: out_bytes as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let read_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("YuvRead"),
+                size: out_bytes as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("YuvBG"),
+                layout: &self.yuv_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: in_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            *guard = Some(YuvScratch {
+                width,
+                height,
+                y_len,
+                uv_len,
+                y_word_bytes: (y_words as usize) * 4,
+                uv_word_bytes: (uv_words as usize) * 4,
+                out_bytes,
+                total_words,
+                in_buf,
+                out_buf,
+                read_buf,
+                bind_group,
+            });
+        }
+
+        let s = guard.as_ref().expect("scratch initialized");
+        let expected_in = (width as usize) * (height as usize) * 4;
+        if rgba.len() != expected_in {
+            return Err(format!("RGBA input size mismatch: {} vs {}", rgba.len(), expected_in));
+        }
+
+        self.queue.write_buffer(&s.in_buf, 0, rgba);
 
         let mut enc = self
             .device
@@ -804,20 +855,20 @@ impl GpuContext {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.yuv_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(total_words.div_ceil(256), 1, 1);
+            pass.set_bind_group(0, &s.bind_group, &[]);
+            pass.dispatch_workgroups(s.total_words.div_ceil(256), 1, 1);
         }
-        enc.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, out_bytes as u64);
+        enc.copy_buffer_to_buffer(&s.out_buf, 0, &s.read_buf, 0, s.out_bytes as u64);
         self.queue.submit(Some(enc.finish()));
 
-        let raw = self.read_buffer_bytes(&read_buf, out_bytes)?;
-        let y_word_bytes = (y_words as usize) * 4;
-        let uv_word_bytes = (uv_words as usize) * 4;
+        let raw = self.read_buffer_bytes(&s.read_buf, s.out_bytes)?;
 
-        let mut packed = Vec::with_capacity(y_len + uv_len * 2);
-        packed.extend_from_slice(&raw[..y_len]);
-        packed.extend_from_slice(&raw[y_word_bytes..y_word_bytes + uv_len]);
-        packed.extend_from_slice(&raw[y_word_bytes + uv_word_bytes..y_word_bytes + uv_word_bytes + uv_len]);
+        let mut packed = Vec::with_capacity(s.y_len + s.uv_len * 2);
+        packed.extend_from_slice(&raw[..s.y_len]);
+        packed.extend_from_slice(&raw[s.y_word_bytes..s.y_word_bytes + s.uv_len]);
+        packed.extend_from_slice(
+            &raw[s.y_word_bytes + s.uv_word_bytes..s.y_word_bytes + s.uv_word_bytes + s.uv_len],
+        );
         Ok(packed)
     }
 

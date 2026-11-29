@@ -28,11 +28,14 @@ pub enum VideoSink {
         encoder_name: String,
     },
     BuiltInH264 {
-        encoder: Encoder,
         muxer: Muxer<BufWriter<File>>,
         width: u32,
         height: u32,
         fps: u32,
+        threads: usize,
+        bitrate_bps: u32,
+        gop_size: usize,
+        pending_yuv: Vec<Vec<u8>>,
         frame_idx: usize,
     },
     AlphaZip {
@@ -56,7 +59,7 @@ impl VideoSink {
     ) -> Result<(Self, String), String> {
         if format == ExportFormat::AlphaPngZip {
             let file = File::create(&out_path).map_err(|e| format!("Cannot create zip file: {e}"))?;
-            let zip = ZipWriter::new(BufWriter::with_capacity(1024 * 1024, file));
+            let zip = ZipWriter::new(BufWriter::with_capacity(2 * 1024 * 1024, file));
             return Ok((
                 VideoSink::AlphaZip {
                     zip,
@@ -68,7 +71,6 @@ impl VideoSink {
             ));
         }
 
-        // Try hardware / ffmpeg encoder on desktop platforms first when available
         if sys.ffmpeg_available {
             if let Some((sink, desc)) =
                 try_open_ffmpeg(format, &out_path, width, height, fps, threads, use_gpu, sys)
@@ -77,91 +79,126 @@ impl VideoSink {
             }
         }
 
-        // Built-in zero-dependency Rust H.264 (OpenH264 + Muxide fast-start MP4)
         let w = (width & !1).max(2);
         let h = (height & !1).max(2);
         let bitrate_bps =
             ((w as u64) * (h as u64) * (fps as u64) / 5).clamp(4_000_000, 40_000_000) as u32;
 
-        let config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(bitrate_bps))
-            .max_frame_rate(FrameRate::from_hz(fps as f32))
-            .usage_type(UsageType::CameraVideoRealTime)
-            .skip_frames(false)
-            .num_threads(threads.min(u16::MAX as usize) as u16)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 2))
-            .vui(VuiConfig::bt601());
-
-        let encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
-            .map_err(|e| format!("OpenH264 init error: {e}"))?;
-
         let file = File::create(&out_path).map_err(|e| format!("Cannot create MP4 file: {e}"))?;
-        let writer = BufWriter::with_capacity(1024 * 1024, file);
+        let writer = BufWriter::with_capacity(2 * 1024 * 1024, file);
         let muxer = MuxerBuilder::new(writer)
             .video(VideoCodec::H264, w, h, fps as f64)
             .build()
             .map_err(|e| format!("MP4 muxer init error: {e}"))?;
 
+        let gop_size = (fps as usize / 2).clamp(10, 30);
+
         Ok((
             VideoSink::BuiltInH264 {
-                encoder,
                 muxer,
                 width: w,
                 height: h,
                 fps,
+                threads: threads.max(1),
+                bitrate_bps,
+                gop_size,
+                pending_yuv: Vec::with_capacity(gop_size * threads.max(1)),
                 frame_idx: 0,
             },
             format!(
-                "Built-in Rust H.264 ({} + {} CPU threads)",
+                "Parallel Rust H.264 ({} + {} CPU threads)",
                 if use_gpu { "GPU YUV" } else { "CPU YUV" },
                 threads
             ),
         ))
     }
 
-    pub fn push_yuv_frame(&mut self, yuv: &[u8]) -> Result<(), String> {
+    pub fn push_yuv_batch(
+        &mut self,
+        yuvs: Vec<Vec<u8>>,
+        pool: &rayon::ThreadPool,
+    ) -> Result<(), String> {
         match self {
             VideoSink::Ffmpeg { stdin, .. } => {
-                stdin
-                    .write_all(yuv)
-                    .map_err(|e| format!("FFmpeg pipe write error: {e}"))?;
+                for yuv in &yuvs {
+                    stdin
+                        .write_all(yuv)
+                        .map_err(|e| format!("FFmpeg pipe write error: {e}"))?;
+                }
                 Ok(())
             }
             VideoSink::BuiltInH264 {
-                encoder,
-                muxer,
-                width,
-                height,
-                fps,
-                frame_idx,
+                pending_yuv,
+                gop_size,
+                threads,
+                ..
             } => {
-                let w = *width as usize;
-                let h = *height as usize;
-                let y_len = w * h;
-                let uv_len = (w / 2) * (h / 2);
-                if yuv.len() < y_len + uv_len * 2 {
-                    return Err("YUV buffer smaller than expected".to_string());
+                pending_yuv.extend(yuvs);
+                let flush_threshold = (*gop_size) * (*threads).max(1);
+                if pending_yuv.len() >= flush_threshold {
+                    self.flush_h264_gops(pool, false)?;
                 }
-                let y = &yuv[..y_len];
-                let u = &yuv[y_len..y_len + uv_len];
-                let v = &yuv[y_len + uv_len..y_len + uv_len * 2];
-                let slices = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
-                let bitstream = encoder
-                    .encode(&slices)
-                    .map_err(|e| format!("H.264 encode error: {e}"))?;
-                let is_key = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I);
-                let nal_bytes = bitstream.to_vec();
+                Ok(())
+            }
+            VideoSink::AlphaZip { .. } => Err("AlphaZip expects RGBA frames".to_string()),
+        }
+    }
+
+    fn flush_h264_gops(&mut self, pool: &rayon::ThreadPool, flush_all: bool) -> Result<(), String> {
+        let VideoSink::BuiltInH264 {
+            muxer,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            gop_size,
+            pending_yuv,
+            frame_idx,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+
+        if pending_yuv.is_empty() {
+            return Ok(());
+        }
+
+        let take_count = if flush_all {
+            pending_yuv.len()
+        } else {
+            (pending_yuv.len() / *gop_size) * (*gop_size)
+        };
+        if take_count == 0 {
+            return Ok(());
+        }
+
+        let batch: Vec<Vec<u8>> = pending_yuv.drain(..take_count).collect();
+        let w = *width as usize;
+        let h = *height as usize;
+        let f = *fps;
+        let br = *bitrate_bps;
+        let gs = *gop_size;
+
+        let encoded_gops: Result<Vec<Vec<(Vec<u8>, bool)>>, String> = pool.install(|| {
+            batch
+                .par_chunks(gs)
+                .map(|gop_frames| encode_gop_h264(gop_frames, w, h, f, br))
+                .collect()
+        });
+
+        for gop in encoded_gops? {
+            for (nal_bytes, is_key) in gop {
                 if !nal_bytes.is_empty() {
-                    let pts = (*frame_idx as f64) / (*fps as f64);
+                    let pts = (*frame_idx as f64) / (f as f64);
                     muxer
                         .write_video(pts, &nal_bytes, is_key)
                         .map_err(|e| format!("MP4 write error: {e}"))?;
                 }
                 *frame_idx += 1;
-                Ok(())
             }
-            VideoSink::AlphaZip { .. } => Err("AlphaZip expects RGBA frames".to_string()),
         }
+        Ok(())
     }
 
     pub fn push_rgba_batch_alpha(
@@ -196,7 +233,10 @@ impl VideoSink {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<(), String> {
+    pub fn finish(mut self, pool: &rayon::ThreadPool) -> Result<(), String> {
+        if let VideoSink::BuiltInH264 { .. } = &self {
+            self.flush_h264_gops(pool, true)?;
+        }
         match self {
             VideoSink::Ffmpeg {
                 mut child,
@@ -224,6 +264,48 @@ impl VideoSink {
             }
         }
     }
+}
+
+fn encode_gop_h264(
+    gop_frames: &[Vec<u8>],
+    w: usize,
+    h: usize,
+    fps: u32,
+    bitrate_bps: u32,
+) -> Result<Vec<(Vec<u8>, bool)>, String> {
+    let config = EncoderConfig::new()
+        .bitrate(BitRate::from_bps(bitrate_bps))
+        .max_frame_rate(FrameRate::from_hz(fps as f32))
+        .usage_type(UsageType::CameraVideoRealTime)
+        .skip_frames(false)
+        .intra_frame_period(IntraFramePeriod::from_num_frames(gop_frames.len() as u32))
+        .vui(VuiConfig::bt601());
+
+    let mut encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+        .map_err(|e| format!("OpenH264 init error: {e}"))?;
+
+    let y_len = w * h;
+    let uv_len = (w / 2) * (h / 2);
+    let mut out = Vec::with_capacity(gop_frames.len());
+
+    for (idx, yuv) in gop_frames.iter().enumerate() {
+        if yuv.len() < y_len + uv_len * 2 {
+            return Err("YUV buffer smaller than expected".to_string());
+        }
+        if idx == 0 {
+            encoder.force_intra_frame();
+        }
+        let y = &yuv[..y_len];
+        let u = &yuv[y_len..y_len + uv_len];
+        let v = &yuv[y_len + uv_len..y_len + uv_len * 2];
+        let slices = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
+        let bitstream = encoder
+            .encode(&slices)
+            .map_err(|e| format!("H.264 encode error: {e}"))?;
+        let is_key = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I) || idx == 0;
+        out.push((bitstream.to_vec(), is_key));
+    }
+    Ok(out)
 }
 
 fn try_open_ffmpeg(

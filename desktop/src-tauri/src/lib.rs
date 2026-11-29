@@ -6,7 +6,7 @@ mod renderer;
 
 use export::{
     begin_export_session, cancel_export_session, default_export_dir, finish_export_session,
-    get_system_compute_info, push_native_frames_batch, push_rgba_frames_batch,
+    get_system_compute_info, push_native_frames_batch, push_raw_frame, push_rgba_frames_batch,
     resolve_compute_plan, AppState,
 };
 
@@ -21,6 +21,7 @@ pub fn run() {
             resolve_compute_plan,
             default_export_dir,
             begin_export_session,
+            push_raw_frame,
             push_native_frames_batch,
             push_rgba_frames_batch,
             finish_export_session,
@@ -113,9 +114,10 @@ mod tests {
             let yuv = engine
                 .rgba_to_yuv420p(&rgba, w, h)
                 .expect("rgba_to_yuv420p");
-            sink.push_yuv_frame(&yuv).expect("push_yuv_frame");
+            sink.push_yuv_batch(vec![yuv], &engine.pool)
+                .expect("push_yuv_batch");
         }
-        sink.finish().expect("finish MP4");
+        sink.finish(&engine.pool).expect("finish MP4");
 
         let meta = std::fs::metadata(&out_mp4).expect("MP4 output exists");
         assert!(meta.len() > 256);
@@ -146,7 +148,7 @@ mod tests {
         let frame = vec![255u8; (w * h * 4) as usize];
         sink.push_rgba_batch_alpha(vec![frame.clone(), frame], &engine.pool)
             .expect("push_rgba_batch_alpha");
-        sink.finish().expect("finish ZIP");
+        sink.finish(&engine.pool).expect("finish ZIP");
 
         let meta = std::fs::metadata(&out_zip).expect("ZIP output exists");
         assert!(meta.len() > 100);

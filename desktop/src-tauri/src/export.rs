@@ -7,14 +7,18 @@ use resvg::tiny_skia::Pixmap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
+use tauri::ipc::InvokeBody;
 use tauri::State;
 
 pub struct AppState {
     pub sys_info: SystemComputeInfo,
     pub sessions: Mutex<HashMap<String, Arc<Mutex<Option<ExportSession>>>>>,
+    pub raw_pipelines: Mutex<HashMap<String, RawPipelineHandle>>,
     pub cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
@@ -23,9 +27,17 @@ impl AppState {
         Self {
             sys_info: detect_system_compute(),
             sessions: Mutex::new(HashMap::new()),
+            raw_pipelines: Mutex::new(HashMap::new()),
             cancel_flags: Mutex::new(HashMap::new()),
         }
     }
+}
+
+pub struct RawPipelineHandle {
+    pub tx: Option<SyncSender<Vec<u8>>>,
+    pub worker: Option<JoinHandle<Result<FinishExportRes, String>>>,
+    pub frames_queued: Arc<AtomicUsize>,
+    pub out_path: PathBuf,
 }
 
 pub struct ExportSession {
@@ -51,7 +63,7 @@ pub struct BeginExportReq {
     pub height: u32,
     pub fps: u32,
     pub format: ExportFormat,
-    pub backdrop_kind: String, // "scene" | "green" | "alpha" | "image" | "video"
+    pub backdrop_kind: String,
     pub scene_svg: Option<String>,
     pub bg_image_png_b64: Option<String>,
     pub font_buffers_b64: Vec<String>,
@@ -101,7 +113,6 @@ pub fn resolve_compute_plan(
 
 #[tauri::command]
 pub fn default_export_dir() -> String {
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let dl = PathBuf::from(&home).join("Downloads");
         if dl.exists() {
@@ -133,9 +144,7 @@ pub fn begin_export_session(
     let mut backdrop_rgba = vec![0u8; pixel_count * 4];
 
     match req.backdrop_kind.as_str() {
-        "alpha" => {
-            // Leave transparent [0,0,0,0]
-        }
+        "alpha" => {}
         "green" => {
             for px in backdrop_rgba.chunks_exact_mut(4) {
                 px.copy_from_slice(&[0, 177, 64, 255]);
@@ -173,7 +182,6 @@ pub fn begin_export_session(
             }
         }
         _ => {
-            // Solid black fallback (or per-frame video backdrop)
             for px in backdrop_rgba.chunks_exact_mut(4) {
                 px.copy_from_slice(&[0, 0, 0, 255]);
             }
@@ -204,31 +212,142 @@ pub fn begin_export_session(
             .unwrap_or(0)
     );
 
-    let session = ExportSession {
-        engine,
-        sink: Some(sink),
-        width: w,
-        height: h,
-        format: req.format,
-        backdrop_rgba,
-        out_path,
-        encoder_label: encoder_label.clone(),
-        gpu_active,
-        threads: plan.threads,
-        started_at: Instant::now(),
-        frames_written: 0,
-    };
-
-    state
-        .sessions
-        .lock()
-        .map_err(|_| "Session lock poisoned".to_string())?
-        .insert(session_id.clone(), Arc::new(Mutex::new(Some(session))));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     state
         .cancel_flags
         .lock()
         .map_err(|_| "Cancel lock poisoned".to_string())?
-        .insert(session_id.clone(), Arc::new(AtomicBool::new(false)));
+        .insert(session_id.clone(), Arc::clone(&cancel_flag));
+
+    // Spawn dedicated background Rust pipeline worker for zero-copy raw frame streaming
+    if req.backdrop_kind == "raw_stream" {
+        let queue_cap = (plan.threads * 2).clamp(8, 32);
+        let (tx, rx) = sync_channel::<Vec<u8>>(queue_cap);
+        let frames_queued = Arc::new(AtomicUsize::new(0));
+        let worker_cancel = cancel_flag;
+        let worker_out = out_path.clone();
+        let worker_label = encoder_label.clone();
+        let worker_threads = plan.threads;
+        let worker_format = req.format;
+
+        let worker = std::thread::spawn(move || -> Result<FinishExportRes, String> {
+            let started_at = Instant::now();
+            let mut sink = sink;
+            let mut frames_written = 0usize;
+            let expected_len = (w as usize) * (h as usize) * 4;
+            let batch_cap = worker_threads.clamp(4, 16);
+            let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_cap);
+
+            let flush_batch = |batch: &mut Vec<Vec<u8>>,
+                               sink: &mut VideoSink,
+                               written: &mut usize|
+             -> Result<(), String> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let drained: Vec<Vec<u8>> = batch.drain(..).collect();
+                let n = drained.len();
+                if worker_format == ExportFormat::AlphaPngZip {
+                    sink.push_rgba_batch_alpha(drained, &engine.pool)?;
+                } else {
+                    let yuvs: Result<Vec<Vec<u8>>, String> = if engine.gpu.is_some() {
+                        drained
+                            .iter()
+                            .map(|rgba| engine.rgba_to_yuv420p(rgba, w, h))
+                            .collect()
+                    } else {
+                        Ok(engine.pool.install(|| {
+                            drained
+                                .par_iter()
+                                .map(|rgba| crate::renderer::rgba_to_yuv420p_cpu(rgba, w, h))
+                                .collect()
+                        }))
+                    };
+                    sink.push_yuv_batch(yuvs?, &engine.pool)?;
+                }
+                *written += n;
+                Ok(())
+            };
+
+            while let Ok(frame) = rx.recv() {
+                if worker_cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_string());
+                }
+                if frame.len() != expected_len {
+                    return Err(format!(
+                        "Frame size mismatch: got {}, expected {}",
+                        frame.len(),
+                        expected_len
+                    ));
+                }
+                batch.push(frame);
+                while batch.len() < batch_cap {
+                    match rx.try_recv() {
+                        Ok(more) => {
+                            if more.len() == expected_len {
+                                batch.push(more);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                flush_batch(&mut batch, &mut sink, &mut frames_written)?;
+            }
+
+            if worker_cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_string());
+            }
+            flush_batch(&mut batch, &mut sink, &mut frames_written)?;
+            sink.finish(&engine.pool)?;
+
+            let meta = std::fs::metadata(&worker_out)
+                .map_err(|e| format!("Cannot read output metadata: {e}"))?;
+            Ok(FinishExportRes {
+                out_path: worker_out.to_string_lossy().to_string(),
+                size_bytes: meta.len(),
+                elapsed_ms: started_at.elapsed().as_millis(),
+                frames_written,
+                encoder_label: worker_label,
+                gpu_active,
+                threads: worker_threads,
+            })
+        });
+
+        state
+            .raw_pipelines
+            .lock()
+            .map_err(|_| "Pipeline lock poisoned".to_string())?
+            .insert(
+                session_id.clone(),
+                RawPipelineHandle {
+                    tx: Some(tx),
+                    worker: Some(worker),
+                    frames_queued,
+                    out_path,
+                },
+            );
+    } else {
+        let session = ExportSession {
+            engine,
+            sink: Some(sink),
+            width: w,
+            height: h,
+            format: req.format,
+            backdrop_rgba,
+            out_path,
+            encoder_label: encoder_label.clone(),
+            gpu_active,
+            threads: plan.threads,
+            started_at: Instant::now(),
+            frames_written: 0,
+        };
+
+        state
+            .sessions
+            .lock()
+            .map_err(|_| "Session lock poisoned".to_string())?
+            .insert(session_id.clone(), Arc::new(Mutex::new(Some(session))));
+    }
 
     Ok(BeginExportRes {
         session_id,
@@ -237,6 +356,61 @@ pub fn begin_export_session(
         gpu_name: plan.gpu_name,
         threads: plan.threads,
     })
+}
+
+/// Zero-copy binary IPC endpoint: receives raw RGBA `Uint8Array` bytes directly without base64 or JSON.
+#[tauri::command]
+pub async fn push_raw_frame(
+    request: tauri::ipc::Request<'_>,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let session_id = request
+        .headers()
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "Missing x-session-id header".to_string())?
+        .to_string();
+
+    let cancel = state
+        .cancel_flags
+        .lock()
+        .map_err(|_| "Cancel lock poisoned".to_string())?
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Unknown export session".to_string())?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+
+    let bytes = match request.body() {
+        InvokeBody::Raw(b) => b.clone(),
+        InvokeBody::Json(_) => return Err("Expected raw binary RGBA payload".to_string()),
+    };
+
+    let (tx, queued_counter) = {
+        let guard = state
+            .raw_pipelines
+            .lock()
+            .map_err(|_| "Pipeline lock poisoned".to_string())?;
+        let pipe = guard
+            .get(&session_id)
+            .ok_or_else(|| "Unknown raw pipeline session".to_string())?;
+        let tx = pipe
+            .tx
+            .as_ref()
+            .ok_or_else(|| "Pipeline already finished".to_string())?
+            .clone();
+        (tx, Arc::clone(&pipe.frames_queued))
+    };
+
+    tokio::task::spawn_blocking(move || {
+        tx.send(bytes)
+            .map_err(|_| "Export worker stopped unexpectedly".to_string())?;
+        Ok(queued_counter.fetch_add(1, Ordering::Relaxed) + 1)
+    })
+    .await
+    .map_err(|e| format!("Send task error: {e}"))?
 }
 
 #[tauri::command]
@@ -297,7 +471,6 @@ pub async fn push_native_frames_batch(
             res?;
             sess.frames_written += count;
         } else {
-            // Convert RGBA -> YUV420p (GPU shader when enabled, else parallel CPU)
             let yuvs: Result<Vec<Vec<u8>>, String> = if sess.engine.gpu.is_some() {
                 rendered_rgba
                     .iter()
@@ -315,13 +488,10 @@ pub async fn push_native_frames_batch(
             };
             let yuv_list = yuvs?;
             let count = yuv_list.len();
-            let sink = sess.sink.as_mut().ok_or("Missing sink")?;
-            for yuv in yuv_list {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("cancelled".to_string());
-                }
-                sink.push_yuv_frame(&yuv)?;
-            }
+            let mut sink = sess.sink.take().ok_or("Missing sink")?;
+            let res = sink.push_yuv_batch(yuv_list, &sess.engine.pool);
+            sess.sink = Some(sink);
+            res?;
             sess.frames_written += count;
         }
 
@@ -411,13 +581,10 @@ pub async fn push_rgba_frames_batch(
             };
             let yuv_list = yuvs?;
             let count = yuv_list.len();
-            let sink = sess.sink.as_mut().ok_or("Missing sink")?;
-            for yuv in yuv_list {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("cancelled".to_string());
-                }
-                sink.push_yuv_frame(&yuv)?;
-            }
+            let mut sink = sess.sink.take().ok_or("Missing sink")?;
+            let res = sink.push_yuv_batch(yuv_list, &sess.engine.pool);
+            sess.sink = Some(sink);
+            res?;
             sess.frames_written += count;
         }
 
@@ -432,6 +599,28 @@ pub async fn finish_export_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<FinishExportRes, String> {
+    let raw_handle = state
+        .raw_pipelines
+        .lock()
+        .map_err(|_| "Pipeline lock poisoned".to_string())?
+        .remove(&session_id);
+
+    if let Some(mut pipe) = raw_handle {
+        let _ = state
+            .cancel_flags
+            .lock()
+            .map(|mut m| m.remove(&session_id));
+        drop(pipe.tx.take());
+        let worker = pipe.worker.take().ok_or("Missing pipeline worker")?;
+        return tokio::task::spawn_blocking(move || {
+            worker
+                .join()
+                .map_err(|_| "Export worker thread panicked".to_string())?
+        })
+        .await
+        .map_err(|e| format!("Finalize join error: {e}"))?;
+    }
+
     let sess_arc = state
         .sessions
         .lock()
@@ -452,7 +641,7 @@ pub async fn finish_export_session(
             .take()
             .ok_or_else(|| "Session already finalized".to_string())?;
         let sink = sess.sink.take().ok_or("Missing sink")?;
-        sink.finish()?;
+        sink.finish(&sess.engine.pool)?;
         let meta = std::fs::metadata(&sess.out_path)
             .map_err(|e| format!("Cannot read output metadata: {e}"))?;
         Ok(FinishExportRes {
@@ -478,6 +667,21 @@ pub fn cancel_export_session(state: State<'_, AppState>, session_id: String) -> 
         .get(&session_id)
     {
         flag.store(true, Ordering::Relaxed);
+    }
+    if let Some(mut pipe) = state
+        .raw_pipelines
+        .lock()
+        .map_err(|_| "Pipeline lock poisoned".to_string())?
+        .remove(&session_id)
+    {
+        drop(pipe.tx.take());
+        let path = pipe.out_path.clone();
+        if let Some(w) = pipe.worker.take() {
+            std::thread::spawn(move || {
+                let _ = w.join();
+                let _ = std::fs::remove_file(path);
+            });
+        }
     }
     if let Some(sess_arc) = state
         .sessions
