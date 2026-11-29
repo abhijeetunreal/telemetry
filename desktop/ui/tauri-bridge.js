@@ -10,28 +10,60 @@
   const dialog = TAURI.dialog;
   const opener = TAURI.opener;
 
-  // Ensure every MapLibre GL canvas preserves its WebGL drawing buffer for zero-blank export capture
+  // Ensure EVERY MapLibre v4.7+ WebGL2 canvas preserves its drawing buffer for export capture
   (function patchMapLibrePreserveBuffer() {
     if (!window.maplibregl || typeof window.maplibregl.Map !== 'function' || window.maplibregl.__pbPatched) return;
     const OrigMap = window.maplibregl.Map;
     class PreservedMap extends OrigMap {
       constructor(opts) {
-        super({ ...(opts || {}), preserveDrawingBuffer: true, fadeDuration: 0 });
+        const o = { ...(opts || {}) };
+        o.preserveDrawingBuffer = true;
+        o.fadeDuration = 0;
+        o.canvasContextAttributes = { ...(o.canvasContextAttributes || {}), preserveDrawingBuffer: true };
+        const origGetCtx = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+          if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') {
+            attrs = { ...(attrs || {}), preserveDrawingBuffer: true };
+          }
+          return origGetCtx.call(this, type, attrs);
+        };
+        try {
+          super(o);
+        } finally {
+          HTMLCanvasElement.prototype.getContext = origGetCtx;
+        }
       }
     }
-    Object.setPrototypeOf(PreservedMap, OrigMap);
     window.maplibregl.Map = PreservedMap;
     window.maplibregl.__pbPatched = true;
-
-    if (typeof els !== 'undefined' && typeof els.values === 'function') {
-      let reset = false;
-      for (const e of els.values()) {
-        if (e.map) { try { e.map.remove(); } catch (x) {} e.map = null; if (e.cv) { e.cv.remove(); e.cv = null; } e._w = 0; reset = true; }
-        if (e.map3d) { try { e.map3d.remove(); } catch (x) {} e.map3d = null; if (e.cam) { e.cam.remove(); e.cam = null; } e._pw = 0; reset = true; }
-      }
-      if (reset && typeof touch === 'function') touch(false);
-    }
   })();
+
+  function resetMapsWithoutPreserveBuffer() {
+    if (typeof els === 'undefined' || typeof els.values !== 'function') return;
+    let reset = false;
+    for (const e of els.values()) {
+      if (e.map) {
+        const cv = e.map.getCanvas && e.map.getCanvas();
+        const gl = cv && (cv.getContext('webgl2') || cv.getContext('webgl'));
+        const ok = gl && gl.getContextAttributes && gl.getContextAttributes().preserveDrawingBuffer;
+        if (!ok) {
+          try { e.map.remove(); } catch (x) {} e.map = null;
+          if (e.cv) { e.cv.remove(); e.cv = null; } e._w = 0; reset = true;
+        }
+      }
+      if (e.map3d) {
+        const cv = e.map3d.getCanvas && e.map3d.getCanvas();
+        const gl = cv && (cv.getContext('webgl2') || cv.getContext('webgl'));
+        const ok = gl && gl.getContextAttributes && gl.getContextAttributes().preserveDrawingBuffer;
+        if (!ok) {
+          try { e.map3d.remove(); } catch (x) {} e.map3d = null;
+          if (e.cam) { e.cam.remove(); e.cam = null; } e._pw = 0; reset = true;
+        }
+      }
+    }
+    if (reset && typeof touch === 'function') touch(false);
+  }
+  resetMapsWithoutPreserveBuffer();
 
   const COMP_LS = 'telemetry-compute-v1';
   let sysInfo = null;
@@ -216,13 +248,82 @@
     return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
   }
 
-  // WebGL2 3D Perspective Projector for map_3d (32x32 tessellated mesh for exact near-plane clipping)
+  // WebGL2 3D Perspective Projector for map_3d (matching VS/FS precision + mipmaps + 2D fallback)
   function createCam3dProjector() {
+    const planeCv = document.createElement('canvas');
+
+    async function preparePlane(C, map3dCanvas) {
+      if (planeCv.width !== C.PW || planeCv.height !== C.PH) {
+        planeCv.width = C.PW; planeCv.height = C.PH;
+      }
+      const pCtx = planeCv.getContext('2d');
+      pCtx.clearRect(0, 0, C.PW, C.PH);
+      if (C.tiles) {
+        if (map3dCanvas && map3dCanvas.width > 0 && map3dCanvas.height > 0) {
+          pCtx.save();
+          pCtx.filter = (C.fx && FX[C.fx]) || 'none';
+          pCtx.drawImage(map3dCanvas, 0, 0, C.PW, C.PH);
+          pCtx.restore();
+        } else {
+          pCtx.fillStyle = '#11151c';
+          pCtx.fillRect(0, 0, C.PW, C.PH);
+        }
+      }
+      if (C.svg) {
+        const svgImg = await loadSvgImage(C.svg);
+        pCtx.drawImage(svgImg, 0, 0, C.PW, C.PH);
+      }
+      return planeCv;
+    }
+
+    function makeProject2d() {
+      const rotCv = document.createElement('canvas');
+      const outCv = document.createElement('canvas');
+      return async function project2d(w, C, map3dCanvas) {
+        await preparePlane(C, map3dCanvas);
+        if (outCv.width !== w.w || outCv.height !== w.h) { outCv.width = w.w; outCv.height = w.h; }
+        if (rotCv.width !== C.PW || rotCv.height !== C.PH) { rotCv.width = C.PW; rotCv.height = C.PH; }
+        const rCtx = rotCv.getContext('2d');
+        rCtx.clearRect(0, 0, C.PW, C.PH);
+        rCtx.save();
+        rCtx.translate(C.PW * 0.5, C.PH * 0.5);
+        rCtx.rotate((-C.bearing * Math.PI) / 180);
+        rCtx.drawImage(planeCv, -C.PW * 0.5, -C.PH * 0.5);
+        rCtx.restore();
+
+        const oCtx = outCv.getContext('2d');
+        oCtx.clearRect(0, 0, w.w, w.h);
+        const rx = (C.pitch * Math.PI) / 180, cx = Math.cos(rx), sx = Math.sin(rx);
+        for (let sy = 0; sy < C.PH; sy += 2) {
+          const y1 = sy - C.PH * 0.5;
+          const y2 = y1 * cx + C.dy;
+          const z2 = y1 * sx;
+          if (z2 >= C.persp * 0.96) continue;
+          const sc = C.persp / (C.persp - z2);
+          const dy = w.h * 0.5 + y2 * sc;
+          if (dy < -4 || dy > w.h + 4) continue;
+          const fadeA = C.fade > 0 ? Math.max(0, Math.min(1, dy / (w.h * (C.fade * 0.01)))) : 1;
+          oCtx.globalAlpha = fadeA;
+          const dw = C.PW * sc;
+          const dh = Math.max(1.5, 2 * cx * sc);
+          oCtx.drawImage(rotCv, 0, sy, C.PW, 2, w.w * 0.5 - dw * 0.5, dy, dw, dh);
+        }
+        oCtx.globalAlpha = 1;
+        return outCv;
+      };
+    }
+
     const glCv = document.createElement('canvas');
-    const gl = glCv.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true });
-    if (!gl) return null;
+    const gl = glCv.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: true,
+      preserveDrawingBuffer: true,
+    });
+    if (!gl) return makeProject2d();
 
     const vs = `#version 300 es
+      precision highp float;
       in vec2 a_pos;
       in vec2 a_uv;
       uniform float u_w;
@@ -252,7 +353,7 @@
         v_uv = a_uv;
       }`;
     const fs = `#version 300 es
-      precision mediump float;
+      precision highp float;
       in vec2 v_uv;
       uniform sampler2D u_tex;
       uniform float u_h;
@@ -271,15 +372,28 @@
       const sh = gl.createShader(type);
       gl.shaderSource(sh, src);
       gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        console.warn('cam3d shader compile error:', gl.getShaderInfoLog(sh));
+        gl.deleteShader(sh);
+        return null;
+      }
       return sh;
     };
+    const vsh = compile(gl.VERTEX_SHADER, vs);
+    const fsh = compile(gl.FRAGMENT_SHADER, fs);
+    if (!vsh || !fsh) return makeProject2d();
+
     const prog = gl.createProgram();
-    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
-    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
+    gl.attachShader(prog, vsh);
+    gl.attachShader(prog, fsh);
     gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.warn('cam3d program link error:', gl.getProgramInfoLog(prog));
+      gl.deleteProgram(prog);
+      return makeProject2d();
+    }
     gl.useProgram(prog);
 
-    // 32x32 tessellated quad avoids perspective warps when corners cross z = u_persp
     const SEG = 32;
     const verts = [];
     for (let iy = 0; iy < SEG; iy++) {
@@ -305,38 +419,24 @@
 
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic') || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+    if (anisoExt) {
+      const maxA = gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 4;
+      gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.max(1, Math.min(16, maxA)));
+    }
 
     const loc = (n) => gl.getUniformLocation(prog, n);
-    const planeCv = document.createElement('canvas');
+    const fallback2d = makeProject2d();
 
     return async function project(w, C, map3dCanvas) {
+      if (gl.isContextLost()) return fallback2d(w, C, map3dCanvas);
+      await preparePlane(C, map3dCanvas);
       if (glCv.width !== w.w || glCv.height !== w.h) {
         glCv.width = w.w; glCv.height = w.h;
-      }
-      if (planeCv.width !== C.PW || planeCv.height !== C.PH) {
-        planeCv.width = C.PW; planeCv.height = C.PH;
-      }
-      const pCtx = planeCv.getContext('2d');
-      pCtx.clearRect(0, 0, C.PW, C.PH);
-
-      if (C.tiles) {
-        if (map3dCanvas && map3dCanvas.width > 0 && map3dCanvas.height > 0) {
-          pCtx.save();
-          pCtx.filter = (C.fx && FX[C.fx]) || 'none';
-          pCtx.drawImage(map3dCanvas, 0, 0, C.PW, C.PH);
-          pCtx.restore();
-        } else {
-          pCtx.fillStyle = '#11151c';
-          pCtx.fillRect(0, 0, C.PW, C.PH);
-        }
-      }
-      if (C.svg) {
-        const svgImg = await loadSvgImage(C.svg);
-        pCtx.drawImage(svgImg, 0, 0, C.PW, C.PH);
       }
 
       gl.viewport(0, 0, w.w, w.h);
@@ -349,6 +449,7 @@
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, planeCv);
+      gl.generateMipmap(gl.TEXTURE_2D);
 
       gl.uniform1f(loc('u_w'), w.w);
       gl.uniform1f(loc('u_h'), w.h);
@@ -370,7 +471,8 @@
     for (const e of els.values()) { if (e.map) a.push(e.map); if (e.map3d) a.push(e.map3d); }
     return a;
   }
-  async function waitMap(m, limit = 12000) {
+  async function waitMap(m, limit = 15000) {
+    try { m.triggerRepaint(); } catch (e) {}
     const t0 = performance.now();
     for (;;) {
       let ok = true;
@@ -845,6 +947,7 @@
       }
 
       const engineDesc = `${session.encoderLabel}${session.gpuActive && session.gpuName ? ' · GPU: ' + session.gpuName : ''}`;
+      resetMapsWithoutPreserveBuffer();
       if (typeof syncDOM === 'function' && typeof styleDirty !== 'undefined' && styleDirty) {
         syncDOM();
         styleDirty = false;
